@@ -1,6 +1,7 @@
+import { startHost } from './host.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -30,6 +31,11 @@ const advise = (id, node, text) => onp('experience', id, text, '--node', node, '
 const advice = card => card.experiences.map(({ id, version }) => [id, version]);
 const marker = '// @onp api.create\n';
 const body = 'export function create() { return 2; }\nconst message = "// @onp literal";\n';
+delete isolated.ONP_EVENTS;
+assert.match(refused('init', 'outside OMP'), /active OMP session/);
+assert.match(refused('overview'), /active OMP session/);
+assert.equal(existsSync(join(repo, '.omp')), false);
+const stopHost = await startHost(binary, isolated);
 try {
   git('init', '-q');
   git('config', 'user.name', 'ONP test');
@@ -39,10 +45,20 @@ try {
   writeFileSync(join(repo, 'client.ts'), "import {create} from './api';\n");
   git('add', 'api.ts', 'client.ts');
   git('commit', '-qm', 'base');
+  verifyOverview();
   const head = git('rev-parse', 'HEAD');
   assert.match(refused(...at(0), 'init', 'other'), /--at-revision/);
+  const initialOverview = onp('overview');
+  assert.equal(initialOverview.head, head);
+  assert.equal(initialOverview.initialized, false);
+  assert.deepEqual(initialOverview.languages, { TypeScript: 2 });
+  assert.equal(existsSync(join(repo, '.omp')), false);
   assert.equal(onp('init', '订单重试').integration, head);
   assert.match(refused('init', 'other'), /already initialized/);
+  const stateBefore = readFileSync(join(repo, '.omp/onp/project.json'), 'utf8');
+  assert.deepEqual(onp('overview'), { ...initialOverview, initialized: true });
+  assert.deepEqual(onp('goal', '订单重试').affected, []);
+  assert.equal(readFileSync(join(repo, '.omp/onp/project.json'), 'utf8'), stateBefore);
   onp('budget', '--seconds', '1');
   assert.match(refused('design', '--if-revision', String(onp('plan').revision), '--scope', 'api.ts', '--role-seconds', '2'), /insufficient time budget/);
   assert.equal(onp('status').consultation, null);
@@ -83,9 +99,14 @@ try {
   assert.deepEqual(onp('brief', '--domain', 'client').waiting.ids, ['client']);
   const plan = onp('brief');
   assert.equal(plan.actions.api.next, 'dispatch');
+  assert.equal(plan.focus.task, 'api');
+  assert.equal(plan.focus.next, 'dispatch');
+  assert.equal(onp('brief', '--limit', '0').focus, null);
+  assert.equal(onp('brief', '--domain', 'client').focus, null);
   assert.equal(plan.actions.api.critical_seconds, 90);
   assert.deepEqual(plan.actions.client.blockers, ['waiting for api']);
   const panel = onp('panel');
+  assert.deepEqual(panel.focus, plan.focus);
   assert.deepEqual(panel.domains, ['api', 'client']);
   assert.deepEqual(panel.tasks.map(t => [t.id, t.next, t.needs, t.scope, t.acceptance, t.seconds]), [
     ['api', 'dispatch', [], ['api.ts'], 'return 2', 60],
@@ -110,6 +131,25 @@ try {
   const worker = (...args) => JSON.parse(invoke(binary, args, first.workspace));
   const denied = (...args) => invoke(binary, args, first.workspace, false);
   assert.equal(worker('brief').attempt, attempt);
+  assert.match(denied('overview'), /assigned worktree/);
+  const fact = ['finding', 'No write before restart', '--kind', 'ruled-out', '--evidence', 'api.ts:2'];
+  const correction = [...fact, '--experience', 'api-key', '--version', '1'];
+  assert.match(refused(...fact), /active ONP worktree/);
+  assert.match(denied(...correction), /not provided/);
+  assert.match(denied('finding', 'hypothesis', '--evidence', ' '), /finding and evidence/);
+  assert.match(denied('finding', 'a'.repeat(2048), '--evidence', 'e'), /2048/);
+  const persisted = worker(...fact);
+  assert.deepEqual(worker(...fact), persisted);
+  const short = worker('context', '--max-bytes', String(Buffer.byteLength(JSON.stringify(worker('context'))) - 1));
+  assert.equal(short.finding_count, 1);
+  assert.deepEqual(short.findings, []);
+  assert.equal(worker('brief').revision, persisted.revision);
+  const restoredFact = worker('compacted', 'event-1').findings[0];
+  assert.equal(restoredFact.text, fact[1]);
+  assert.equal(restoredFact.evidence, 'api.ts:2');
+  assert.equal(restoredFact.kind, 'ruled-out');
+  worker('compacted', 'event-1');
+  assert.equal(onp('history', 'api').task.attempts.at(-1).compactions, 1);
   const updatesAt = worker('brief').revision;
   const notify = (topic, text) => onp('notify', 'api', attempt, topic, text);
   assert.match(refused('updates'), /active ONP worktree/);
@@ -141,12 +181,29 @@ try {
   assert.equal(scoped('client', updatesAt).next, fixed.revision);
   onp('pause', 'api', 'operator paused');
   assert.match(denied('updates'), /suspended/);
+  assert.match(denied(...fact), /suspended/);
   assert.match(refused('notify', 'api', attempt, 'late', 'ignored'), /suspended/);
   onp('resume', 'api');
   assert.equal(worker('context').contracts[0].text, 'same operation');
   assert.deepEqual(advice(first.card), []);
   assert.deepEqual(advice(worker('context')), []);
   assert.deepEqual(advice(worker('context', '--advice', '1')), [['api-key', 1]]);
+  const disputed = worker(...correction);
+  assert.equal(worker(...correction).revision, disputed.revision);
+  assert.deepEqual(onp('brief').experience_review, ['api-key']);
+  assert.deepEqual(advice(onp('context', 'client')), [['retry-keys', 1]]);
+  assert.equal(onp('history', 'api-key').findings[0].attempt, attempt);
+  assert.match(denied('uphold', 'api-key', '1', '--by', 'worker', '--evidence', 'trust me'), /assigned worktree/);
+  assert.match(refused('retire', 'api-key', '--by', 'lead', '--reason', 'old'), /--version/);
+  assert.match(refused('uphold', 'api-key', '2', '--by', 'lead', '--evidence', 'stale'), /superseded/);
+  const reviewed = onp('uphold', 'api-key', '1', '--by', 'lead', '--evidence', 'duplicates reproduced after restart');
+  assert.deepEqual(reviewed.resolved, [disputed.revision]);
+  assert.equal(onp('history', 'api-key').reviews[0].detail.by, 'lead');
+  assert.equal(worker(...correction).revision, disputed.revision);
+  assert.deepEqual(onp('brief').experience_review, []);
+  const adviceUpdate = worker('updates', '--since', String(fixed.revision)).events;
+  assert.equal(adviceUpdate.length, 1);
+  assert.match(adviceUpdate[0].text, /api-key v1 is active/);
   assert.match(denied('retire', 'api-key', '--by', 'worker', '--reason', 'disagree'), /assigned worktree/);
   assert.match(denied('context', 'client'), /assigned worktree/);
   assert.match(denied('context', '--role', 'lead'), /assigned worktree/);
@@ -156,6 +213,8 @@ try {
   assert.match(denied('checkpoint', 'client', attempt), /match this assignment/);
   worker('handoff', '--blocked', 'waiting for schema');
   assert.equal(onp('brief').actions.api.next, 'inspect_handoff');
+  assert.equal(onp('brief').focus.attempt, attempt);
+  assert.equal(onp('panel').focus.next, 'inspect_handoff');
   const active = panelTask('api');
   const reservation = onp('history', 'api').task.attempts.at(-1);
   assert.equal(active.next, 'inspect_handoff');
@@ -188,14 +247,17 @@ try {
   assert.deepEqual(onp('status').experience_review, []);
   assert.match(refused('submit', 'api', attempt), /invalidated/);
   assert.match(denied('handoff', 'late'), /invalidated/);
+  assert.match(denied(...fact), /invalidated/);
   assert.match(denied('updates'), /invalidated/);
   assert.match(refused('notify', 'api', attempt, 'late', 'ignored'), /invalidated/);
   assert.equal(scoped('api', latest.next).current.next, 'recover');
+  assert.equal(onp('brief').focus.next, 'recover');
   onp('return', 'api', attempt, 'superseded', '--stopped');
   assert.match(refused('return', 'api', attempt, 'duplicate', '--stopped'), /not the active/);
   onp('decide', 'policy', 'persist', '--author', 'lead', '--reason', 'restart', '--node', 'api.create');
   onp('seen', 'policy', '1');
   assert.deepEqual(onp('brief', '--domain', 'client').pending_decisions, [{id: 'policy', version: 1}]);
+  assert.deepEqual(onp('brief').focus, { next: 'decision', id: 'policy', version: 1, text: 'persist', reason: 'restart' });
   assert.deepEqual(onp('ready'), []);
   onp('approve', 'policy', '1', 'user');
   const next = onp('start', 'api', 'a', '--from-checkpoint');
@@ -212,8 +274,13 @@ try {
   assert.equal(next.card.attempt.contracts.key, 2);
   assert.equal(next.card.previous_handoff.handoff.text, 'schema available');
   assert.equal(next.card.previous_handoff.contracts.key, 1);
+  assert.equal(next.card.findings[0].revision, disputed.revision);
+  assert.equal(next.card.findings[0].outdated, true);
+  assert.doesNotMatch(invoke(binary, ['context', 'api', '--independent']), /No write|findings|api-key|previous_handoff/);
+  assert.match(denied(...fact), /no longer active/);
   const reviewCard = onp('context', 'api', '--role', 'reviewer');
   assert.equal(reviewCard.contracts[0].version, 2);
+  assert.doesNotMatch(JSON.stringify(reviewCard), /No write|finding|api-key/);
   assert.deepEqual(reviewCard.decisions, [{id: 'policy', version: 1, text: 'persist'}]);
   assert.doesNotMatch(JSON.stringify(reviewCard), /schema available|experiences|attempt|previous_handoff|"reason"/);
   assert.doesNotMatch(invoke(binary, ['context', 'client', '--role', 'reviewer']), /Save the key|retry-keys|retry test/);
@@ -236,7 +303,9 @@ try {
   onp('claim', 'client');
   assert.match(refused('notify', 'client', client.card.attempt.id, 'late', 'ignored'), /claimed/);
   assert.match(invoke(binary, ['updates'], client.workspace, false), /claimed/);
+  assert.match(invoke(binary, fact, client.workspace, false), /claimed/);
   assert.equal(onp('brief').actions.client.next, 'await_user');
+  assert.equal(onp('brief').focus.next, 'await_user');
   assert.match(refused('submit', 'client', client.card.attempt.id), /claimed/);
   onp('handback', 'client', '--complete', '--stopped');
   onp('submit', 'api', next.card.attempt.id);
@@ -251,6 +320,7 @@ try {
   onp('accept', 'client', ...check.slice(0, 5), 'grep', '-q', 'create();', 'client.ts');
   onp('merge', 'client', ...check);
   assert.equal(onp('brief').release_candidate, true);
+  assert.equal(onp('brief').focus.next, 'release');
   assert.match(invoke(binary, ['graph', 'state']), /Accepted --> .*Integrated/);
   assert.match(refused('release', ...check.slice(0, 5), 'false'), /check failed/);
   assert.equal(onp('status').stable, null);
@@ -258,6 +328,7 @@ try {
   assert.equal(onp('panel').last_release_check.passed, false);
   const release = onp('release', ...check);
   assert.equal(onp('status').stable, release.evidence.commit);
+  assert.equal(onp('brief').focus.next, 'stable');
   assert.equal(onp('summary').last_release_check.commit, release.evidence.commit);
   assert.equal(onp('summary').tasks.client.last_check.passed, true);
   const pipeline = (...args) => ['orchestrate', '--if-revision', String(onp('plan').revision), ...args];
@@ -272,6 +343,7 @@ try {
   const resumed = onp(...pipeline(...check));
   assert.deepEqual(resumed.events, { merge: 1 });
   assert.notEqual(resumed.integration, resumed.stable);
+  assert.equal(onp('brief').focus.next, 'release');
   assert.equal(resumed.stable, release.evidence.commit);
   assert.match(refused(...pipeline('--release', ...check.slice(0, 5), 'false')), /check failed/);
   assert.equal(onp('status').stable, resumed.stable);
@@ -404,14 +476,78 @@ try {
   assert.ok(read.tasks.find(t => t.id === 'main').blockers.includes('pending decision'));
   assert.equal(onp('history', 'stock').decision[0].seen, false);
 
+  // A08: an old observation cannot invalidate a newer version or a namesake in another project.
+  const twin = join(root, 'twin');
+  mkdirSync(twin);
+  const other = (...args) => JSON.parse(invoke(binary, args, twin));
+  other('init', 'independent stock');
+  other('node', 'other', 'inventory', '--domain', 'inventory');
+  other('experience', 'stock-rule', 'other project', '--author', 'qa', '--evidence', 'other evidence', '--condition', 'restock', '--reconsider', 'updates', '--node', 'other');
+  const twinRevision = other('brief').revision;
+  onp('approve', 'stock', '2', 'qa');
+  advise('stock-rule', 'other', 'always reserve');
+  const oldRun = onp('start', 'main', 'shop');
+  const readRun = (...args) => JSON.parse(invoke(binary, args, oldRun.workspace));
+  assert.deepEqual(advice(oldRun.card), [['stock-rule', 1]]);
+  advise('stock-rule', 'other', 'reserve once');
+  const report = ['finding', 'duplicate reservation', '--evidence', 'order 17', '--experience', 'stock-rule', '--version'];
+  assert.match(invoke(binary, [...report, '2'], oldRun.workspace, false), /not provided/);
+  const oldFinding = readRun(...report, '1');
+  assert.deepEqual(advice(readRun('context')), [['stock-rule', 2]]);
+  assert.deepEqual(onp('status').experience_review, ['restart']);
+  assert.equal(onp('history', 'stock-rule').findings[0].revision, oldFinding.revision);
+  const currentFinding = readRun(...report, '2');
+  assert.deepEqual(onp('brief', '--domain', 'inventory').experience_review, ['stock-rule']);
+  assert.deepEqual(advice(readRun('context')), []);
+  assert.match(refused('retire', 'stock-rule', '--version', '1', '--by', 'qa', '--reason', 'late'), /superseded/);
+  assert.match(readRun('updates').events[0].text, /stock-rule v2 is review/);
+  onp('experience', 'stock-rule', 'reserve with token', '--version', '2', '--author', 'lead', '--node', 'other', '--evidence', 'order 17', '--condition', 'duplicate', '--reconsider', 'protocol');
+  assert.deepEqual(advice(readRun('context')), [['stock-rule', 3]]);
+  assert.equal(onp('history', 'stock-rule').findings[1].revision, currentFinding.revision);
+  assert.deepEqual(other('history', 'stock-rule').findings, []);
+  assert.equal(other('brief').revision, twinRevision);
+  assert.deepEqual(other('brief').experience_review, []);
+  assert.equal(other('find', 'stock-rule').experiences[0].experience.text, 'other project');
+  onp('return', 'main', oldRun.card.attempt.id, 'diagnose', '--stopped');
+  const cleanRun = onp('start', 'main', 'independent', '--independent');
+  assert.equal(cleanRun.card.independent, true);
+  const snapshotFile = join(repo, '.omp/onp/project.json');
+  const activeSnapshot = readFileSync(snapshotFile, 'utf8');
+  const expired = JSON.parse(activeSnapshot);
+  expired.tasks.main.attempts.at(-1).started = 0;
+  try {
+    writeFileSync(snapshotFile, JSON.stringify(expired));
+    assert.match(invoke(binary, fact, cleanRun.workspace, false), /expired/);
+    assert.equal(onp('brief').revision, expired.revision);
+  } finally {
+    writeFileSync(snapshotFile, activeSnapshot);
+  }
+  assert.doesNotMatch(invoke(binary, ['context', '--full'], cleanRun.workspace), /stock-rule|duplicate reservation|findings|reserve with token/);
+  onp('return', 'main', cleanRun.card.attempt.id, 'done', '--stopped');
+  assert.equal(onp('context', 'main').findings[0].attempt, oldRun.card.attempt.id);
+
   // Schema 1 snapshots may have a passed flag instead of issues and no handoff history.
   const legacy = JSON.parse(readFileSync(join(repo, '.omp/onp/project.json'), 'utf8'));
+  legacy.schema = 1;
+  delete legacy.appointments;
+  delete legacy.acknowledged;
+  for (const task of Object.values(legacy.tasks)) {
+    delete task.direct;
+    delete task.exclusions;
+    for (const a of task.attempts) {
+      delete a.direct;
+      delete a.responsible;
+    }
+  }
   const lastCheck = legacy.tasks.client.evidence.at(-1);
   lastCheck.passed = lastCheck.issues.length === 0;
   delete lastCheck.issues;
   for (const assignment of legacy.tasks.client.attempts) {
     delete assignment.handoffs;
     delete assignment.context_limits;
+    delete assignment.advice;
+    delete assignment.findings;
+    delete assignment.compactions;
   }
   const legacyRoot = join(root, 'legacy');
   mkdirSync(join(legacyRoot, '.omp/onp'), { recursive: true });
@@ -419,7 +555,187 @@ try {
   const restored = JSON.parse(invoke(binary, ['panel'], legacyRoot));
   assert.deepEqual(restored.tasks.find(t => t.id === 'client').last_check,
     { action: 'recheck', commit: lastCheck.commit, passed: true });
+  const legacyFile = join(legacyRoot, '.omp/onp/project.json');
+  const versionOne = readFileSync(legacyFile, 'utf8');
+  const lookup = (...args) => JSON.parse(invoke(binary, args, legacyRoot));
+  const roster = lookup('team');
+  assert.ok(roster.domains.every(row => row.lead === null));
+  assert.ok(roster.conflicts.some(row => row.task === 'client' && row.owner === 'web'));
+  assert.equal(readFileSync(legacyFile, 'utf8'), versionOne);
+  const backup = join(legacyRoot, `.omp/onp/.runtime/schema-1-r${legacy.revision}.json`);
+  writeFileSync(backup, 'unrelated backup');
+  assert.match(invoke(binary, ['goal', 'new goal'], legacyRoot, false), /backup conflicts/);
+  assert.equal(readFileSync(legacyFile, 'utf8'), versionOne);
+  rmSync(backup);
+  lookup('goal', 'new goal');
+  assert.equal(readFileSync(backup, 'utf8'), versionOne);
+  const migrated = JSON.parse(readFileSync(legacyFile, 'utf8'));
+  assert.equal(migrated.schema, 2);
+  assert.equal(migrated.stable, legacy.stable);
+  assert.deepEqual(migrated.decisions, legacy.decisions);
+  assert.deepEqual(migrated.tasks.client.evidence, legacy.tasks.client.evidence);
+  const unknown = JSON.stringify({ ...migrated, schema: 999 });
+  writeFileSync(legacyFile, unknown);
+  assert.match(invoke(binary, ['goal', 'unsupported'], legacyRoot, false), /unsupported project schema/);
+  assert.equal(readFileSync(legacyFile, 'utf8'), unknown);
+
+  verifyOrderMap();
   console.log('Project graph, experience, scheduling, handoff, review, integration and stable export passed');
 } finally {
+  await stopHost();
+  assert.match(refused('brief'), /active OMP session/);
   rmSync(root, { recursive: true, force: true });
+}
+
+function verifyOverview() {
+  const dir = join(root, 'unmapped');
+  const overview = (...args) => invoke(binary, ['overview', ...args], dir);
+  const file = path => {
+    const full = join(dir, path);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, 'private content: // @onp invalid marker');
+  };
+  for (const path of ['package.json', 'src/main.ts', 'tests/pay.test.ts', 'src/tools/cli.py',
+    'src/tools/deeper/main.go', 'target/main.rs', 'node_modules/package.json', '.env.prod',
+    'private/main.js', '.hidden/main.js']) file(path);
+  writeFileSync(join(dir, '.gitignore'), 'private/\n');
+  symlinkSync(repo, join(dir, 'external'), 'dir');
+  // Even a large source file is name-only evidence; its contents are not parsed.
+  truncateSync(join(dir, 'src/main.ts'), 128 * 1024 * 1024);
+  const small = JSON.parse(overview());
+  assert.equal(small.head, null);
+  assert.equal(small.initialized, false);
+  assert.deepEqual(small.directories, ['src', 'tests']);
+  assert.deepEqual(small.manifests, ['package.json']);
+  assert.deepEqual(small.entrypoints, ['src/main.ts', 'src/tools/cli.py']);
+  assert.deepEqual(small.tests, ['tests/pay.test.ts']);
+  assert.deepEqual(small.languages, { TypeScript: 2, Python: 1 });
+  assert.equal(small.sampled_files, 4);
+  const single = JSON.parse(overview('--limit', '1'));
+  assert.equal(single.truncated, true);
+  assert.deepEqual(single.languages, { TypeScript: 2 });
+  assert.deepEqual(single.entrypoints, ['src/main.ts']);
+  for (const n of ['0', '11']) assert.match(invoke(binary, ['overview', '--limit', n], dir, false), /--limit/);
+  assert.match(invoke(binary, [...at(1), 'overview'], dir, false), /revision/);
+  for (let i = 0; i < 12; i++) {
+    const pkg = `${'界'.repeat(17)}-${i}`;
+    for (const name of ['package.json', 'index.js', 'pay.spec.js']) file(`${pkg}/${name}`);
+  }
+  file(`${'x'.repeat(150)}/main.py`);
+  const full = overview('--limit', '10');
+  assert.ok(Buffer.byteLength(full) + 1 <= 4096);
+  assert.doesNotMatch(full, /private content|x{150}/);
+  const sample = JSON.parse(full);
+  assert.ok(sample.truncated);
+  for (const key of ['directories', 'manifests', 'entrypoints', 'tests']) assert.equal(sample[key].length, 10);
+  for (let i = 0; i < 2100; i++) writeFileSync(join(dir, `src/part${i}.rs`), '');
+  const large = JSON.parse(overview());
+  assert.ok(large.truncated);
+  assert.ok(large.sampled_files <= 2049); // root manifest plus at most 2048 deeper entries
+  assert.deepEqual(large.manifests[0], 'package.json');
+  assert.equal(existsSync(join(dir, '.omp')), false);
+  console.log(`Name-only overview: ${Buffer.byteLength(full) + 1} bytes with 10 examples/group; sampled ${large.sampled_files} files in large tree`);
+}
+
+// F02–F04 and F11. The first map needs no Git history. A business cycle is legal.
+function verifyOrderMap() {
+  const orders = join(root, 'orders');
+  mkdirSync(orders);
+  const query = (...args) => JSON.parse(invoke(binary, args, orders));
+  const reject = (...args) => invoke(binary, args, orders, false);
+  const deltaFile = join(root, 'delta.json');
+  const delta = (change, revision = query('brief').revision) => {
+    writeFileSync(deltaFile, JSON.stringify(change));
+    return [...at(revision), 'map', deltaFile];
+  };
+  const goal = 'Exactly one order';
+  const component = (id, domain, uses = []) => ({ id, domain, uses, description: id, files: [] });
+  const assignment = (id, owner, node, needs = []) => ({ id, owner, nodes: [node], needs,
+    goal: `deliver ${id}`, scope: [owner], accept: `check ${id}`, exclusions: 'payment' });
+  const orderMap = {
+    nodes: [component('order.create', 'api', ['payment']), component('order.retry', 'app', ['order.create']),
+      component('payment', 'pay', ['order.create'])],
+    contracts: [{ id: 'payment-api', text: 'Do not change the payment endpoint', nodes: ['payment'] }],
+    tasks: [assignment('server', 'api', 'order.create'), assignment('mobile', 'app', 'order.retry')],
+  };
+  const create = graph => {
+    writeFileSync(deltaFile, JSON.stringify(graph));
+    return ['init', '--map', deltaFile, '--', goal];
+  };
+  assert.match(reject(...create({ nodes: [] })), /requires nodes/);
+  assert.match(reject(...create({ ...orderMap, goal: 'two goals' })), /goal separately/);
+  assert.match(reject(...create({ nodes: [component('ui', 'app', ['unknown'])] })), /unknown node/);
+  assert.match(reject(...create({ ...orderMap, tasks: [assignment('api', 'api', 'order.create', ['api'])] })), /cycle/);
+  assert.equal(existsSync(join(orders, '.omp')), false);
+  const initialMap = query(...create(orderMap));
+  assert.equal(initialMap.integration, null);
+  assert.equal(initialMap.revision, 1);
+  assert.equal(initialMap.focus.next, 'baseline');
+  assert.equal(initialMap.waiting.count, 2);
+  assert.deepEqual(initialMap, query('brief', '--limit', '2'));
+  mkdirSync(join(orders, 'app'));
+  const fromChild = JSON.parse(invoke(binary, ['overview'], join(orders, 'app')));
+  assert.equal(fromChild.initialized, true);
+  assert.deepEqual(fromChild.directories, ['app']);
+  assert.equal(fromChild.head, null);
+  assert.deepEqual(query('history').events[0].detail.created, ['server', 'mobile']);
+  assert.match(reject(...create(orderMap)), /already initialized/);
+  assert.deepEqual(query('impact', 'payment-api').tasks, ['mobile', 'server']);
+  assert.deepEqual(query('history').goals, [goal]);
+  assert.match(reject(...delta({ goal: 'stale' }, 0)), /project changed/);
+  assert.match(reject(...delta({ nodes: [component('lost', 'api', ['absent'])] })), /unknown node/);
+  assert.match(reject(...delta({ goal: 'invalid', tasks: [assignment('x', 'api', 'order.create', ['y']),
+    assignment('y', 'app', 'order.retry', ['x'])] })), /cycle/);
+  assert.equal(query('brief').revision, initialMap.revision);
+  assert.deepEqual(query('history').goals, [goal]);
+  assert.equal(query('graph','json').nodes.lost, undefined);
+  assert.equal(query(...delta({ goal, nodes: orderMap.nodes })).unchanged, true);
+  for (const args of [['init','-q'], ['config','user.name','Local'], ['config','user.email','local@example.invalid'],
+    ['commit','--allow-empty','-qm','base']]) invoke('git', args, orders);
+  query('baseline');
+  query('budget', '--slots', '2');
+  const guide = join(root, 'guide.json');
+  writeFileSync(guide, JSON.stringify({ sources: ['order API v1'], practices: 'Preserve keys across retries',
+    verify: 'Replay an order twice', troubleshoot: 'Ask the API owner for an order trace' }));
+  const appoint = (domain, name) => ['appoint', domain, name, '--remit', domain, '--exclusions', 'other domains',
+    '--model', 'lab/local', '--reason', 'order protocol knowledge', '--guide', guide];
+  const domain = name => query('team', '--domain', name).domains[0];
+  for (const [d, lead] of [['app', 'Delta'], ['api', 'Atlas'], ['pay', 'Iris']]) query(...appoint(d, lead));
+  assert.deepEqual(query('team', '--lead', 'Iris').domains[0].contracts, { 'payment-api': 1 });
+  assert.deepEqual(domain('pay').tasks, []);
+  assert.equal(query('status').reserved_ms, 0);
+  assert.deepEqual(query('plan','--parallel','2').selected.sort(), ['mobile','server']);
+  assert.ok(query('impact','payment-api').contacts.some(c => c.lead === 'Iris' && c.domain === 'pay'));
+  assert.match(reject(...at(query('brief').revision), ...appoint('api', 'Delta')), /already appointed/);
+  const running = query('start','server','builder');
+  assert.match(reject('dismiss','api','Atlas','--reason','handover'), /active/);
+  assert.match(reject(...delta({ nodes: [component('order.create','new-service')] })), /cannot move active/);
+  const change = { goal: 'Exactly one order after restart', nodes: [component('order.retry','app')] };
+  const updated = query(...delta(change));
+  assert.deepEqual(updated.affected, ['mobile']);
+  assert.deepEqual(updated.previous['order.retry'].uses, ['order.create']);
+  assert.equal(query(...delta(change)).revision, updated.revision);
+  assert.equal(query('context','mobile').original_goal, goal);
+  assert.equal(domain('api').tasks[0].attempt, running.card.attempt.id);
+  assert.equal(domain('api').tasks[0].stale, null);
+  assert.deepEqual(domain('app').attention.map(e => e.revision), [updated.revision]);
+  assert.deepEqual(query('brief', '--domain', 'app').team[0].pending, domain('app').attention);
+  const receipt = query('acknowledge', 'app', 'Delta', '--through', String(updated.revision));
+  assert.equal(query('acknowledge', 'app', 'Delta', '--through', String(updated.revision)).revision, receipt.revision);
+  assert.equal(domain('app').guide_review, updated.revision);
+  query('return', 'server', running.card.attempt.id, 'done', '--stopped');
+  const next = query('contract','payment-api','Protect payment v2','--node','payment');
+  assert.deepEqual(next.affected, ['server']);
+  assert.deepEqual(domain('app').attention, []);
+  assert.equal(domain('pay').attention.at(-1).action, 'contract');
+  assert.equal(query('history','payment-api').contract[0].text, orderMap.contracts[0].text);
+  const split = query(...delta({ nodes: [component('order.retry','mobile-ui'), component('order.cache','app')] }));
+  assert.deepEqual(domain('app').nodes, ['order.cache']);
+  query(...at(split.revision), ...appoint('app', 'Echo'));
+  assert.match(reject('acknowledge','app','Delta','--through',String(split.revision)), /current appointment/);
+  assert.deepEqual(domain('app').attention.map(e => e.revision), [split.revision]);
+  assert.equal(query('history','app').appointments[0].until, domain('app').lead.since);
+  assert.equal(domain('mobile-ui').lead, null);
+  assert.deepEqual(query('team').conflicts.map(c => c.task), ['mobile']);
+  console.log('Schema migration, atomic mapping, appointments and scoped change recovery passed');
 }
