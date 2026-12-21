@@ -7,6 +7,7 @@ mod mapping;
 mod organization;
 mod project;
 mod report;
+mod route;
 mod schedule;
 mod selection;
 mod skills;
@@ -407,6 +408,8 @@ fn run(
         .arg(&plugin)
         .env_remove("ONP_REQUESTED_EFFORT");
     if matches!(mode, Mode::Auto) {
+        let workspace_bound =
+            matches!(role, skills::Role::Worker) && project::workspace()?.is_some();
         command.args([
             "--no-extensions",
             "--no-lsp",
@@ -417,6 +420,8 @@ fn run(
             "--tools",
             if matches!(invocation, Invocation::Consultation { .. }) {
                 "read,grep,glob"
+            } else if matches!(invocation, Invocation::Worker(..)) || workspace_bound {
+                "onp"
             } else {
                 "read,grep,glob,onp"
             },

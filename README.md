@@ -6,6 +6,8 @@ ONP 是 [Oh My Pi（OMP）](https://github.com/can1357/oh-my-pi) 的扩展，在
 
 [快速开始](#快速开始) · [使用手册](docs/usage.md) · [架构](docs/architecture.md) · [贡献指南](CONTRIBUTING.md)
 
+从任务 ID 接手时，`onp route TASK` 根据工程图给出当前动作、限制、代码位置和可复用的证据。受管 Worker 只取图内缺失的源码片段。重复的数据处理可[沉淀为图上的工具](docs/usage.md#从图接手和复用工具)，不必让每个执行者重新写一遍。
+
 ## 安装
 
 先安装官方 OMP 并配置模型，确保 `omp` 在 `PATH` 中。ONP 0.2 的接入基线为 OMP 19.7.0。构建 ONP 需要 Git、支持 Rust 2024 的稳定版 Rust 工具链和 C 编译器。请将 Cargo 的二进制目录加入 `PATH`，默认位置为 `~/.cargo/bin`。

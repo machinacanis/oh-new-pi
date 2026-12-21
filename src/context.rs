@@ -142,6 +142,7 @@ impl Project {
                 .collect(),
         );
         card["owner"] = json!(task.owner);
+        card["route"] = self.guidance(id, &nodes);
         card["decisions"] = json!(self.decisions_for(&nodes));
         let flows = self
             .flows

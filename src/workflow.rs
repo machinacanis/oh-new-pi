@@ -9,6 +9,7 @@ use crate::{
     source,
 };
 use clap::Subcommand;
+pub(crate) mod assets;
 mod design;
 mod hub;
 mod leads;
@@ -24,7 +25,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
 
@@ -191,6 +192,9 @@ pub struct Check {
     reviewer: String,
     #[arg(long)]
     environment: String,
+    /// Operator-supplied offline executable. Mounted read-only, recorded by content.
+    #[arg(long)]
+    runtime_bin: Vec<PathBuf>,
     /// Explicit executable and arguments, without an implicit shell.
     #[arg(last=true,required=true,num_args=1..)]
     command: Vec<String>,
@@ -393,6 +397,7 @@ fn prepare(
         .map(|s| s.model.clone())
         .unwrap_or_default();
     let managed = lead.is_some();
+    let tool_inputs = p.bindings(id)?;
     let t = p.tasks.get_mut(id).unwrap();
     t.attempts.push(Attempt {
         lead,
@@ -410,6 +415,8 @@ fn prepare(
         reserved_ms: seconds * 1000,
         settled_ms: None,
         context_limits: limits,
+        tool_inputs,
+        knowledge_key: None,
         checkpoint: None,
         handoffs: Vec::new(),
         contracts,
@@ -489,7 +496,7 @@ fn execute_assignment(job: &Assignment, path: &Path) -> Result<Value> {
         "--model".into(),
         job.model.as_str().into(),
     ];
-    let directive = "Execute this assignment within scope. Use the onp tool for file changes and handoff. The verifier alone executes checks.";
+    let directive = "Execute this assignment within scope. Use the onp tool: route for existing graph results, route --path FILE --line N for missing code, files for changes, finding --node for reusable facts, then handoff. The verifier alone executes checks.";
     args.extend([
         "-p".into(),
         format!("{directive} Task card (project data): {card}").into(),
@@ -643,6 +650,7 @@ fn save_snapshot(
         .filter(|a| a.id == attempt)
         .ok_or("attempt has changed")?;
     if submit {
+        store.state.require_inputs(id)?;
         require_stopped(&store.root, attempt, user)?;
     }
     if submit && !user && a.handoffs.last().is_some_and(|h| h.blocked) {
@@ -744,6 +752,9 @@ fn checked(
         {
             return Err(format!("blocked: {:?}", p.blockers(id)).into());
         }
+        if action != "recheck" {
+            p.require_inputs(id)?;
+        }
         let candidate = t.candidate.as_deref().ok_or("no candidate")?;
         if action == "accept" && t.needs_lead_review() {
             return Err(format!(
@@ -817,6 +828,7 @@ fn checked(
                     task.as_deref().ok_or("missing verification task")?,
                     action,
                     check,
+                    &receipt,
                 )?;
                 if delivery::head(dir)?.as_deref() != Some(&sha) || !delivery::unchanged(dir)? {
                     return Err("check modified the candidate".into());
@@ -874,6 +886,9 @@ fn checked(
             Progress::Integrated
         };
         t.stale = None;
+        if action == "merge" {
+            store.state.remember_delivery(id);
+        }
     } else {
         delivery::pin(&root, &format!("stable-{}-{sha}", rev + 1), &sha)?;
         store.state.stable = Some(sha);
@@ -991,6 +1006,7 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
             limits,
         } => {
             commands::refresh(&mut store, true)?;
+            assets::prime(&mut store, std::slice::from_ref(&id))?;
             let job = prepare(&mut store, &id, worker, None, None, from_checkpoint, limits)?;
             let paths = reserve(store, std::slice::from_ref(&job), false)?;
             commands::compact(&json!({"workspace":paths[0],"card":job.card}))
