@@ -44,7 +44,10 @@ Rust 在编译时嵌入 `omp/` 下的插件和 `skills/` 下的角色指引。�
 | 建图、独立审查、返工 | `node tests/management.mjs` | 管理角色边界和验收结果 |
 | 后台编排与取消 | `node tests/orchestration.mjs` | 任务绑定、通知、撤权和结算 |
 | 终端面板 | `node tests/panel.mjs` | Linux 上的真实交互，需要 `tmux` 和 `omp` |
+| 本机 Web 工作台 | `node tests/web.mjs` | Linux、Bun、支持 Collab 的 OMP 和 Chrome（可设 `CHROME_BIN`），本地回环模型和独立浏览器 |
 | 文档与命令示例 | 在临时目录运行受影响的示例，检查相对链接和标题锚点 | 使用已构建的 CLI，避免改动真实项目 |
+
+`web/vendor/` 是为离线 Cargo 安装保留的 wterm 分发资源。仅在升级锁定的 `@wterm` 依赖时用 `npm run vendor:web` 从已安装依赖重新生成，并保留许可证。修改工作台源文件后和修改扩展一样，需要重新构建 Rust 二进制。
 
 ## 文档维护
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -294,7 +294,15 @@ try {
   assert.ok(!cli('history').events.some(e => e.action === 'role-start' && e.detail.role === 'lead'));
   assert.deepEqual(Object.fromEntries(models), {alpha: 'loop', beta: 'alt', combined: 'loop'});
   assert.equal(cli('history', 'alpha').task.attempts[0].findings[0].text, 'newline-required');
-  assert.equal(summary.events.notify, 1);
+  assert.equal(summary.events.notify ?? 0, 0);
+  const audit = readdirSync(join(root, 'onp/runs'), { recursive: true }).filter(p => p.endsWith('guidance.jsonl'))
+    .flatMap(p => readFileSync(join(root, 'onp/runs', p), 'utf8').trim().split('\n').map(row => JSON.parse(row)));
+  for (const [target, text] of [[architect, 'clarified-scope'], [bindings[0], 'only-for-alpha']]) {
+    const records = audit.filter(entry => entry.attempt === target.attempt && entry.agent === target.agent && entry.text === text);
+    assert.deepEqual(records.map(entry => entry.status), ['recorded', 'injected']);
+    assert.equal(records[0].source, 'operator');
+    assert.equal(records[0].id, records[1].id);
+  }
   assert.equal(summary.events.accept, 3);
   assert.equal(summary.events.merge, 3);
   assert.equal(summary.events.release, 1);

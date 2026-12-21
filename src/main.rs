@@ -10,6 +10,7 @@ mod schedule;
 mod selection;
 mod skills;
 mod source;
+mod web;
 mod workflow;
 
 use clap::Parser;
@@ -59,6 +60,22 @@ enum Cli {
         role: Option<skills::Role>,
         #[arg(last = true)]
         omp_args: Vec<OsString>,
+    },
+    /// Launch the local OMP workbench in a browser (Unix, requires Bun).
+    Web {
+        /// Prefer WebGL2 over the default DOM renderer.
+        #[arg(long)]
+        webgl: bool,
+        #[arg(last = true)]
+        omp_args: Vec<OsString>,
+    },
+    #[command(hide = true)]
+    WebState,
+    #[command(hide = true)]
+    WebCheck {
+        task: String,
+        attempt: String,
+        revision: Option<u64>,
     },
     /// List runs, newest first.
     List,
@@ -242,6 +259,9 @@ fn append(path: &Path, value: &impl Serialize) -> Result<()> {
 
 enum Invocation<'a> {
     Interactive,
+    Web {
+        webgl: bool,
+    },
     Worker(&'a Path, &'a str, &'a str, &'a mut selection::Execution),
     Consultation {
         id: &'a str,
@@ -263,7 +283,9 @@ fn run(
     if forwarded.iter().any(|arg| arg == "--no-tools") {
         return Err("OMP --no-tools disables the ONP extension".into());
     }
-    let requested = if matches!(invocation, Invocation::Interactive) {
+    let web_run = matches!(invocation, Invocation::Web { .. });
+    let interactive = web_run || matches!(invocation, Invocation::Interactive);
+    let requested = if interactive {
         None
     } else {
         managed_effort(forwarded)?
@@ -308,7 +330,10 @@ fn run(
     fs::write(dir.join("role"), role.name())?;
     eprintln!("onp run {id} ({mode})");
     let clock = Instant::now();
-    let mut command = Command::new("omp");
+    let mut command = match invocation {
+        Invocation::Web { webgl } => web::launch(&dir, webgl)?,
+        _ => Command::new("omp"),
+    };
     let explicit_cwd = forwarded.iter().enumerate().find_map(|(i, arg)| {
         if arg == "--cwd" {
             forwarded.get(i + 1).map(Path::new)
@@ -319,13 +344,11 @@ fn run(
     let cwd = env::current_dir()?;
     if explicit_cwd.is_none() {
         command.arg("--cwd").arg(match invocation {
-            Invocation::Interactive => cwd.as_path(),
+            Invocation::Interactive | Invocation::Web { .. } => cwd.as_path(),
             Invocation::Worker(dir, ..) | Invocation::Consultation { dir, .. } => dir,
         });
     }
-    if matches!(invocation, Invocation::Interactive)
-        && let Err(error) = report::session(&dir, explicit_cwd.unwrap_or(&cwd))
-    {
+    if interactive && let Err(error) = report::session(&dir, explicit_cwd.unwrap_or(&cwd)) {
         eprintln!("onp: session telemetry not linked: {error}");
     }
     let binary = env::current_exe()?;
@@ -393,7 +416,7 @@ fn run(
             verified = execution.observe(&events, expected);
             status
         }
-        Invocation::Interactive => command.status().map_err(Into::into),
+        Invocation::Interactive | Invocation::Web { .. } => command.status().map_err(Into::into),
     };
     drop(lease);
     let elapsed_ms = clock.elapsed().as_millis() as u64;
@@ -419,7 +442,15 @@ fn run(
     fs::remove_file(hub)?;
     fs::remove_file(panel)?;
     fs::remove_file(models)?;
-    child.map_err(|e| format!("could not start omp: {e}"))?;
+    if web_run {
+        fs::remove_dir_all(dir.join("web"))?;
+    }
+    let executable = if web_run {
+        "bun (required for onp web)"
+    } else {
+        "omp"
+    };
+    child.map_err(|e| format!("could not start {executable}: {e}"))?;
     if events.metadata()?.len() == 0 {
         eprintln!("onp: no extension events recorded. Check OMP extension loading.");
         if exit == 0 {
@@ -466,7 +497,7 @@ fn cli() -> Result<u8> {
     if at_revision.is_some() && !matches!(command, Cli::Project(_)) {
         return Err("--at-revision requires a project command".into());
     }
-    if !matches!(command, Cli::Run { .. }) {
+    if !matches!(command, Cli::Run { .. } | Cli::Web { .. }) {
         require_host()?;
     }
     if let Cli::Skill { topic } = command {
@@ -488,6 +519,14 @@ fn cli() -> Result<u8> {
     if env::var_os("ONP_WORKER").is_some() {
         return Err("managed workers can only use their assigned project commands".into());
     }
+    if workspace.is_some()
+        && matches!(
+            command,
+            Cli::Web { .. } | Cli::WebState | Cli::WebCheck { .. }
+        )
+    {
+        return Err("web commands require the project workspace".into());
+    }
     let root = runs()?;
     let locate = |id: &RunId| -> Result<PathBuf> {
         let dir = root.join(&id.0);
@@ -498,6 +537,31 @@ fn cli() -> Result<u8> {
     };
     match command {
         Cli::Project(_) | Cli::Skill { .. } => unreachable!(),
+        Cli::Web { webgl, omp_args } => {
+            if omp_args.iter().any(|a| {
+                matches!(
+                    a.to_str().and_then(|s| s.split('=').next()),
+                    Some(
+                        "--cwd" | "--profile" | "--no-session" | "--mode" | "-p" | "--print" | "--"
+                    )
+                )
+            }) {
+                return Err("onp web needs an interactive, saved session in the current workspace and default profile".into());
+            }
+            return run(
+                &root,
+                Mode::Auto,
+                skills::Role::Director,
+                &omp_args,
+                Invocation::Web { webgl },
+            );
+        }
+        Cli::WebState => web::state()?,
+        Cli::WebCheck {
+            task,
+            attempt,
+            revision,
+        } => web::check(&task, &attempt, revision)?,
         Cli::Run {
             observe,
             role,

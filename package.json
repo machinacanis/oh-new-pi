@@ -4,11 +4,16 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "vendor:web": "bun web/vendor.mjs"
   },
   "devDependencies": {
     "@oh-my-pi/pi-coding-agent": "19.7.0",
     "@types/node": "24.19.5",
-    "typescript": "5.9.3"
+    "@wterm/dom": "0.6.1",
+    "@wterm/ghostty": "0.6.1",
+    "puppeteer-core": "25.18.1",
+    "typescript": "5.9.3",
+    "ws": "8.22.1"
   }
 }

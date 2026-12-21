@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ONP 工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/terminal.css">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="app" class="layout-standard" data-view="map" data-layout="standard">
+    <header class="topbar" role="banner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">ONP</span>
+        <span class="brand-name">工程工作台</span>
+      </div>
+      <div class="project-summary">
+        <span id="project-goal" class="project-goal">尚未载入工程</span>
+        <span id="project-rev" class="badge badge-neutral" hidden></span>
+      </div>
+      <nav class="view-tabs" role="tablist" aria-label="工作区视图">
+        <button type="button" role="tab" id="tab-map" class="view-tab" data-view-tab="map" aria-selected="true" aria-controls="view-map">工程地图</button>
+        <button type="button" role="tab" id="tab-run" class="view-tab" data-view-tab="run" aria-selected="false" aria-controls="view-run">运行驾驶舱</button>
+      </nav>
+      <button type="button" id="layout-toggle" class="btn btn-ghost layout-toggle" aria-pressed="false" title="在分栏与更大的终端空间之间切换">终端优先</button>
+    </header>
+
+    <div class="statusbar" id="statusbar" hidden>
+      <span id="status-message" class="status-message" role="status" aria-live="polite"></span>
+      <span id="error-message" class="error-message" role="alert" hidden>
+        <span id="error-text"></span>
+        <button type="button" id="error-dismiss" class="icon-btn" aria-label="关闭错误提示">×</button>
+      </span>
+    </div>
+
+    <main class="main" id="main">
+      <div class="main-scroll" id="main-scroll">
+        <section class="view" id="view-map" role="tabpanel" aria-labelledby="tab-map">
+          <div class="view-head">
+            <div class="view-title">
+              <h1>工程地图</h1>
+              <p class="view-sub" id="map-sub">领域、节点、依赖、契约与任务归属</p>
+            </div>
+            <div class="map-search">
+              <input type="search" id="node-search" class="search-input" placeholder="搜索节点、领域、文件、负责人…" aria-label="搜索工程地图节点" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+
+          <div class="empty-state" id="map-empty" hidden>
+            <h2 id="map-empty-title">尚未载入工程</h2>
+            <p id="map-empty-text">连接后将在此显示工程节点、依赖关系与契约；没有数据时不展示示例内容。</p>
+          </div>
+
+          <div class="map-layout" id="map-content" hidden>
+            <div class="map-main">
+              <div class="search-results" id="search-results" aria-live="polite" hidden></div>
+              <div class="domain-strip" id="domain-strip" aria-label="领域与负责人"></div>
+              <section class="panel graph-card" aria-label="节点依赖图">
+                <div class="graph-head">
+                  <div class="graph-caption" id="graph-caption"></div>
+                  <div class="graph-actions">
+                    <button type="button" class="btn btn-ghost btn-small" id="graph-focus" hidden>清除搜索</button>
+                    <button type="button" class="btn btn-ghost btn-small" id="graph-toggle-all" hidden>展开全部</button>
+                  </div>
+                </div>
+                <div class="graph-scroll" id="graph-scroll" tabindex="0" aria-label="依赖关系图，可滚动">
+                  <svg id="graph-svg" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="工程节点依赖图"></svg>
+                </div>
+                <div class="graph-legend">箭头 A → B 表示 A 依赖 B · 点击节点查看详情 · 大图默认只展开选中节点的直接邻域</div>
+              </section>
+            </div>
+            <aside class="panel inspector" id="node-detail" aria-label="节点详情"></aside>
+          </div>
+        </section>
+
+        <section class="view" id="view-run" role="tabpanel" aria-labelledby="tab-run" hidden>
+          <div class="view-head">
+            <div class="view-title">
+              <h1>运行驾驶舱</h1>
+              <p class="view-sub" id="run-sub">进度、预算、受管 Agent 与最近事件</p>
+            </div>
+          </div>
+
+          <div class="empty-state" id="run-empty" hidden>
+            <h2 id="run-empty-title">尚未载入工程</h2>
+            <p id="run-empty-text">连接后将在此显示任务进度、时间预算、受管 Agent 与事件；没有数据时不展示示例内容。</p>
+          </div>
+
+          <div id="run-content" hidden>
+            <div class="kpi-grid" id="run-kpis"></div>
+            <div class="run-grid">
+              <section class="panel agents-panel" aria-label="受管 Agent">
+                <div class="panel-head">
+                  <h2>受管 Agent</h2>
+                  <span class="panel-meta" id="agents-summary"></span>
+                </div>
+                <div class="agent-cards" id="running-agents"></div>
+                <div class="history-wrap" id="history-wrap" hidden>
+                  <button type="button" class="link-btn" id="history-toggle" aria-expanded="false" aria-controls="history-agents">
+                    历史 Agent（<span id="history-count">0</span>）
+                  </button>
+                  <div class="history-list" id="history-agents" hidden></div>
+                </div>
+              </section>
+
+              <section class="panel events-panel" aria-label="最近事件">
+                <div class="panel-head">
+                  <h2>最近事件</h2>
+                  <span class="panel-meta" id="events-summary"></span>
+                </div>
+                <ol class="event-list" id="events-list"></ol>
+              </section>
+
+              <section class="panel tasks-panel" aria-label="任务进度">
+                <div class="panel-head">
+                  <h2>任务进度</h2>
+                  <span class="panel-meta" id="tasks-summary"></span>
+                </div>
+                <div class="task-list" id="task-list"></div>
+              </section>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <aside class="dock" id="dock" aria-label="终端与观察">
+      <div class="term-workspace" id="term-workspace">
+        <section class="term-pane director-pane" id="pane-director" data-pane-id="director" aria-label="Director 常驻终端">
+          <header class="pane-head">
+            <div class="pane-title">
+              <span class="pane-dot" aria-hidden="true"></span>
+              <strong class="pane-name">Director</strong>
+              <span class="pane-badge" id="renderer-label"></span>
+            </div>
+            <div class="pane-head-actions" role="group" aria-label="Director 终端控制">
+            <button type="button" class="pane-btn" data-nav="up" data-pane-id="director" title="向上滚动">上滚</button>
+            <button type="button" class="pane-btn" data-nav="down" data-pane-id="director" title="向下滚动">下滚</button>
+            <button type="button" class="pane-btn" data-nav="top" data-pane-id="director" title="滚动到顶部">顶部</button>
+            <button type="button" class="pane-btn" data-nav="bottom" data-pane-id="director" title="滚动到底部">底部</button>
+              <button type="button" class="pane-btn" data-nav="expand" data-pane-id="director" title="展开终端">展开</button>
+              <button type="button" class="pane-btn" data-search-toggle="director" aria-expanded="false" aria-controls="search-row-director">查找</button>
+            </div>
+          </header>
+          <div class="pane-search" id="search-row-director" hidden>
+            <input type="search" class="pane-search-input" id="search-input-director" placeholder="查找终端内容…" aria-label="在 Director 终端中查找" autocomplete="off" spellcheck="false">
+            <button type="button" class="pane-btn" data-search-action="prev" data-pane-id="director" title="上一个匹配（Shift+Enter）">上一个</button>
+            <button type="button" class="pane-btn" data-search-action="next" data-pane-id="director" title="下一个匹配（Enter）">下一个</button>
+            <button type="button" class="pane-btn" data-search-action="clear" data-pane-id="director">清除</button>
+          </div>
+          <div class="term-body">
+            <div class="term-host" id="term-director" data-pane-id="director"></div>
+          </div>
+        </section>
+
+        <div class="observer-area">
+          <div class="observer-empty" id="observer-empty">暂无观察窗。在「运行驾驶舱」点击运行中 Agent 的「观察终端」，最多同时平铺 4 个观察窗。</div>
+          <div class="observer-grid" id="observer-grid"></div>
+
+          <section class="guide-panel" id="guide-panel" aria-label="结构化指导">
+            <div class="guide-head">
+              <h2>结构化指导</h2>
+              <span class="badge badge-neutral" id="guide-state">未绑定</span>
+            </div>
+            <div class="guide-binding" id="guide-binding">
+              <p class="binding-empty">未选择观察目标。点击观察窗或运行驾驶舱中的 Agent 以绑定指导对象。</p>
+            </div>
+            <div class="guide-form">
+              <div class="guide-field">
+                <label for="guide-kind">指导类型</label>
+                <select id="guide-kind" class="select-input">
+                  <option value="fact">事实</option>
+                  <option value="correction">纠正</option>
+                  <option value="hint">提示</option>
+                  <option value="hypothesis">假设</option>
+                  <option value="constraint">约束</option>
+                  <option value="check">检查</option>
+                  <option value="risk">风险</option>
+                </select>
+              </div>
+              <label class="sr-only" for="guide-text">指导内容</label>
+              <textarea id="guide-text" class="guide-text" rows="3" maxlength="2000" placeholder="向当前观察目标补充事实、约束或检查项（1–2000 字符）…" disabled></textarea>
+              <div class="guide-row">
+                <span class="guide-count" id="guide-count">0 / 2000</span>
+                <button type="button" class="btn btn-primary btn-small" id="guide-submit" disabled>提交指导</button>
+              </div>
+              <p class="guide-hint" id="guide-hint">仅运行中的尝试可提交；「已注入」表示进入上下文，不代表已采纳。指导不包含批准或执行命令。</p>
+              <p class="guide-pending" id="guide-pending" hidden></p>
+              <p class="guide-error" id="guide-error" role="alert"></p>
+            </div>
+            <div class="audit">
+              <div class="audit-head">
+                <h3>审计记录</h3>
+                <span class="panel-meta" id="guide-audit-count"></span>
+              </div>
+              <div class="audit-list" id="guide-audit"></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </aside>
+  </div>
+</body>
+</html>
