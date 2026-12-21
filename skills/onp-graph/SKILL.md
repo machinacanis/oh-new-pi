@@ -3,6 +3,7 @@ name: onp-graph
 description: Locate code, trace consumers and maintain the project graph.
 ---
 # ONP graph
+For mapped work `onp route TASK` derives next action, constraints, dependencies, indexed symbols and reusable results. `onp tool list` shows versions, owners and reuse. One data capability per provider node, linked through `uses`. The operator reserves before building and approves the integrated script. Normal dispatch computes missing results once. Test programs belong only to the verifier. Feed evidence back via node findings; surface missing edges instead of inventing inputs.
 Before initialization or when workspace structure is missing, `onp overview` samples names only (≤4 KiB, three levels, `--limit 1` to `10` per group). It uses the project root or, before initialization, the current directory. `head` is local Git HEAD, not necessarily the integration baseline. Counts describe a sample. `truncated` signals omitted examples or limits; absence never proves a file or responsibility is missing. Avoid repeating reconnaissance for the same goal. Use supplied briefs and `onp changes --since REV --limit 5` for deltas instead of full snapshots.
 
 Only for explicitly authorized parallel onboarding of independent domains add `--onboard-parallel N` to `design --recruit --max-tasks 0`. Check free slots and budget first. Otherwise consultations are serial. Cancellation stops the draft; inspect `recover` before retrying.

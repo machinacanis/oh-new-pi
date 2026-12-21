@@ -54,6 +54,11 @@ pub enum ProjectCommand {
         #[arg(long, default_value_t = 5)]
         limit: usize,
     },
+    /// Derive next action, constraints, code locations and reusable evidence from the graph.
+    Route(crate::route::Query),
+    /// Manage graph-owned data tools. Mutations require trusted operator approval.
+    #[command(subcommand)]
+    Tool(workflow::assets::Command),
     /// Persist a finding or challenge an experience version supplied to this attempt.
     Finding(crate::knowledge::Finding),
     #[command(hide = true)]
@@ -388,6 +393,7 @@ impl Project {
         }
         if task.progress == Progress::Pending {
             reasons.extend(self.division_issues(id));
+            reasons.extend(self.tool_blockers(id));
             if self.integration.is_none() {
                 reasons.push("missing Git baseline".into());
             }
@@ -737,7 +743,7 @@ impl Project {
                     .filter(|(id, _)| included(id))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 print(
-                    &json!({"revision":self.revision,"goal":self.goals.last(),"team":self.team_report(domain.as_deref(),None),"nodes":nodes,"contracts":contracts,"flows":flows,"decisions":self.decisions_for(&nodes.keys().copied().cloned().collect()),"tasks":tasks,"files":files,"markers":markers}),
+                    &json!({"revision":self.revision,"goal":self.goals.last(),"team":self.team_report(domain.as_deref(),None),"nodes":nodes,"contracts":contracts,"flows":flows,"decisions":self.decisions_for(&nodes.keys().copied().cloned().collect()),"tasks":tasks,"files":files,"markers":markers,"tools":self.catalog(Some(&nodes.keys().copied().cloned().collect()))}),
                 )?
             }
             View::Components => {
@@ -928,8 +934,15 @@ pub fn execute_worker(
         .find(|(_, t)| t.active().is_some_and(|a| a.id == attempt))
         .ok_or("attempt is no longer active")?;
     workflow::live(t, attempt)?;
+    if !matches!(
+        command,
+        Handoff { blocked: true, .. } | Updates { .. } | Brief { .. }
+    ) {
+        store.state.require_inputs(id)?;
+    }
     let a = t.active().unwrap();
     match command {
+        Route(query) if query.id.as_ref().is_none_or(|task|task==id) => crate::route::show(&store,id,Some(attempt),query),
         Brief { domain: None, .. } => compact(&json!({
             "revision":store.state.revision,"id":id,"goal":t.goal,"owner":t.owner,"attempt":attempt,
             "scope":t.scope,"acceptance":t.acceptance,
@@ -978,7 +991,7 @@ pub fn execute_worker(
             let action = workflow::Execution::Checkpoint { id: Some(id.clone()), attempt: Some(attempt.into()) };
             workflow::execute(store, action)
         }
-        _ => Err("assigned worktree permits only brief, context, updates, finding, handoff and matching checkpoint commands".into()),
+        _ => Err("assigned worktree permits only brief, route, context, updates, finding, handoff and matching checkpoint commands".into()),
     }
 }
 
@@ -1034,6 +1047,14 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
     let (event, detail) = match command {
         Init { .. } | Batch { .. } | Organization(_) | Map { .. } | Overview { .. } => {
             unreachable!()
+        }
+        Tool(action) => return workflow::assets::manage(store, action, at_revision),
+        Route(query) => {
+            let id = query
+                .id
+                .clone()
+                .ok_or("provide a task ID outside a reserved worktree")?;
+            return crate::route::show(&store, &id, None, query);
         }
         Plan { domain, parallel } => {
             return compact(&json!(p.plan(

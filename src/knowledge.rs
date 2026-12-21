@@ -39,7 +39,11 @@ pub struct Finding {
     pub text: String,
     #[arg(long)]
     pub evidence: String,
-    #[arg(long, default_value = "fact", value_parser = ["fact", "ruled-out", "open", "next"])]
+    /// Attach a reusable observation to one assigned graph node.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[arg(long, default_value = "fact", value_parser = ["fact", "ruled-out", "open", "next", "automate"])]
     pub kind: String,
     #[arg(long, requires = "version")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,6 +69,14 @@ pub fn record(mut store: Store, task: String, finding: Finding) -> Result<()> {
         return Err("provide a finding and evidence reference within 2048 bytes".into());
     }
     let p = &mut store.state;
+    if finding
+        .node
+        .as_ref()
+        .is_some_and(|n| !p.tasks[&task].nodes.contains(n))
+        || (finding.kind == "automate" && finding.node.is_none())
+    {
+        return Err("choose an assigned node for this finding".into());
+    }
     let a = p.tasks.get_mut(&task).unwrap().attempts.last_mut().unwrap();
     if let Some(previous) = a.findings.iter().find(|r| r.finding == finding) {
         return compact(&json!({"revision":previous.revision,"attempt":a.id}));

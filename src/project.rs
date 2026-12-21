@@ -126,6 +126,10 @@ pub struct Attempt {
     pub settled_ms: Option<u64>,
     #[serde(default)]
     pub context_limits: crate::context::Limits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_inputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_key: Option<String>,
     pub checkpoint: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub advice: crate::knowledge::Exposure,
@@ -209,6 +213,10 @@ pub struct Project {
     pub decisions: BTreeMap<String, Vec<Decision>>,
     #[serde(default)]
     pub experiences: BTreeMap<String, Vec<Experience>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, crate::workflow::assets::Tool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_results: BTreeMap<String, crate::workflow::assets::Receipt>,
     pub tasks: BTreeMap<String, Task>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub appointments: BTreeMap<String, Vec<crate::organization::Appointment>>,
@@ -316,6 +324,8 @@ impl Store {
             flows: BTreeMap::new(),
             decisions: BTreeMap::new(),
             experiences: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            tool_results: BTreeMap::new(),
             tasks: BTreeMap::new(),
             appointments: BTreeMap::new(),
             acknowledged: BTreeMap::new(),
@@ -532,6 +542,13 @@ impl Project {
         }
         for (id, t) in &self.tasks {
             require_ids(&t.nodes, &self.nodes, "node")?;
+            if t.attempts.iter().any(|a| {
+                a.tool_inputs
+                    .values()
+                    .any(|k| !self.tool_results.contains_key(k))
+            }) {
+                return Err(format!("{id}: missing tool evidence").into());
+            }
             if t.active().is_some() != (t.progress == Progress::Running)
                 || t.attempts.iter().any(|a| !source::valid_id(&a.id))
             {

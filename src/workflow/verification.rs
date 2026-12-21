@@ -93,6 +93,40 @@ fn proof<'a>(project: &'a Project, key: &str) -> Result<Option<&'a Value>> {
     Ok(None)
 }
 
+// An offline verifier may need standalone executables not installed under /usr.
+// Authorize individual immutable artifacts, never a home, cache or host directory.
+fn runtime(check: &Check) -> Result<Value> {
+    if check.runtime_bin.is_empty() {
+        return Ok(Value::Null);
+    }
+    use std::io::Read;
+    let mut hashes = serde_json::Map::new();
+    for path in &check.runtime_bin {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("expected an executable name")?;
+        if !crate::source::valid_id(name)
+            || hashes.contains_key(name)
+            || !path.is_absolute()
+            || path.canonicalize()? != *path
+            || !path.is_file()
+        {
+            return Err("runtime requires distinct absolute regular executables".into());
+        }
+        let mut file = std::fs::File::open(path)?;
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic)?;
+        if magic != *b"\x7fELF" {
+            return Err("runtime must be a standalone ELF executable".into());
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&magic).update_reader(file)?;
+        hashes.insert(name.into(), json!(hasher.finalize().to_hex().as_str()));
+    }
+    Ok(Value::Object(hashes))
+}
+
 pub(super) fn claim(
     store: &mut Store,
     task: Option<&str>,
@@ -100,6 +134,7 @@ pub(super) fn claim(
     check: &Check,
 ) -> Result<Value> {
     text(&check.command[0])?;
+    let binaries = runtime(check)?;
     for (id, t) in &store.state.tasks {
         if task.is_some_and(|wanted| wanted != id) {
             continue;
@@ -128,7 +163,8 @@ pub(super) fn claim(
             if d["environment"] != check.environment {
                 return Err(format!("unverified release environment for {id}").into());
             }
-            matched |= d["command"] == json!(check.command);
+            matched |=
+                d["command"] == json!(check.command) && d["verification"]["runtime"] == binaries;
             coverage.insert(id.clone(), d["verification"].clone());
         }
         if !matched {
@@ -140,6 +176,7 @@ pub(super) fn claim(
     if let Some(previous) = proof(&store.state, &key)? {
         if previous["environment"] != check.environment
             || previous["command"] != json!(check.command)
+            || previous["verification"]["runtime"] != binaries
         {
             return Err("verification already performed; cannot switch recipe or environment for identical inputs".into());
         }
@@ -148,8 +185,7 @@ pub(super) fn claim(
         return Ok(v);
     }
     let task = store.state.task(id)?;
-    let receipt =
-        json!({"key":key,"grant":store.state.revision+1,"reused":false,"reviewer":check.reviewer});
+    let receipt = json!({"key":key,"grant":store.state.revision+1,"reused":false,"reviewer":check.reviewer,"runtime":binaries});
     store.commit("check-start",json!({"task":id,"commit":commit,"verification":receipt,
         "reason":task.acceptance,"nodes":task.nodes,"environment":check.environment,"command":check.command}))?;
     Ok(receipt)
@@ -157,12 +193,7 @@ pub(super) fn claim(
 
 // Never lend the verifier the host's credentials, Git metadata, hub, network,
 // stdin or writable project state. A missing sandbox is a failed check.
-pub(super) fn run(
-    dir: &Path,
-    id: &str,
-    action: &str,
-    check: &Check,
-) -> Result<std::process::ExitStatus> {
+pub(super) fn sandbox() -> Command {
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .env_clear()
@@ -196,16 +227,41 @@ pub(super) fn run(
             "/dev",
             "--tmpfs",
             "/tmp",
-            "--bind",
         ])
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .stdin(Stdio::null());
+    command
+}
+
+pub(super) fn run(
+    dir: &Path,
+    id: &str,
+    action: &str,
+    check: &Check,
+    receipt: &Value,
+) -> Result<std::process::ExitStatus> {
+    let mut command = sandbox();
+    if !check.runtime_bin.is_empty() {
+        command.env("PATH", "/usr/local/bin:/usr/bin:/bin:/runtime");
+        for path in &check.runtime_bin {
+            command
+                .arg("--ro-bind")
+                .arg(path)
+                .arg(Path::new("/runtime").join(path.file_name().unwrap()));
+        }
+    }
+    command
+        .arg("--bind")
         .arg(dir)
         .args(["/work", "--chdir", "/work", "--"])
         .args(&check.command)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", "/tmp")
         .env("ONP_CHECK_TASK", id)
         .env("ONP_CHECK_ACTION", action)
-        .stdin(Stdio::null())
         .stdout(Stdio::from(std::io::stderr()));
-    Ok(command.status()?)
+    let status = command.status()?;
+    if runtime(check)? != receipt["runtime"] {
+        return Err("verification runtime changed".into());
+    }
+    Ok(status)
 }

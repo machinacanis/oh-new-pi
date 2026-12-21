@@ -33,6 +33,7 @@ export function gate(pi: ExtensionAPI, binary: string) {
   pi.on('tool_call', ({ toolName, input }, ctx) => {
     if (ctx.agent.kind !== 'main') return denied;
     if (toolName === 'onp' && !consulting) return;
+    if (process.env.ONP_WORKER) return denied;
     if (inspect.has(toolName) && local(ctx.cwd, (input as { path?: unknown }).path, toolName)) return;
     return denied;
   });
@@ -42,7 +43,7 @@ export function gate(pi: ExtensionAPI, binary: string) {
   const parameters = type({ args: 'string[]', 'input?': 'string', 'files?': change.array() });
   pi.registerTool<typeof parameters>({
     name: 'onp', label: 'ONP', loadMode: 'essential', parameters,
-    description: 'ONP argv without shell or executable. Query e.g. args:["brief"]. Director can propose init/map (input: JSON string), design or dispatch for operator confirmation. Worker only: files:[{path,content,find?}] within assigned scope; find replaces one exact match, omit to write, remove:true with empty content deletes. args:[] edits only. Worker handoff, finding, checkpoint, context, updates. No test, shell, approval or release.',
+    description: 'ONP argv without shell or executable. Worker: args:["route"] for graph evidence and results, ["route","--path",file,"--line","1"] for a scoped excerpt. Also handoff, finding, checkpoint, context, updates. Worker only: files:[{path,content,find?}] within assigned scope; find replaces one exact match, omit to write, remove:true with empty content deletes. args:[] edits only. Director can propose init/map (input: JSON string), design or dispatch for operator confirmation. No test, shell, approval or release.',
     async execute(_id, { args, input, files }, signal, _update, ctx) {
       if (ctx.agent.kind !== 'main' || input !== undefined && files !== undefined) throw Error('Invalid ONP request');
       const op = args[0] === '--at-revision' ? args[2] : args[0];

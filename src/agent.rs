@@ -27,13 +27,14 @@ struct Change {
 fn apply(changes: Vec<Change>) -> Result<()> {
     let (root, attempt) = project::workspace()?.ok_or("file changes need a reserved Worker")?;
     let store = project::Store::open_at(root.clone())?;
-    let task = store
+    let (id, task) = store
         .state
         .tasks
-        .values()
-        .find(|t| t.active().is_some_and(|a| a.id == attempt))
+        .iter()
+        .find(|(_, t)| t.active().is_some_and(|a| a.id == attempt))
         .ok_or("attempt is no longer active")?;
     workflow::live(task, &attempt)?;
+    store.state.require_inputs(id)?;
     if task.direct
         || std::env::var("ONP_WORKER").as_deref() != Ok(attempt.as_str())
         || std::env::var("ONP_ROLE").as_deref() != Ok("worker")
@@ -132,6 +133,7 @@ pub fn invoke(args: Vec<String>, confirmed: bool, changes: bool) -> Result<()> {
             || !matches!(
                 action,
                 Brief { .. }
+                    | Route(_)
                     | Context(_)
                     | Updates { .. }
                     | Finding(_)
@@ -164,6 +166,8 @@ pub fn invoke(args: Vec<String>, confirmed: bool, changes: bool) -> Result<()> {
         | Changes { .. }
         | Summary { .. }
         | Context(_)
+        | Route(_)
+        | Tool(workflow::assets::Command::List)
         | History { .. }
         | Recover
         | Organization(organization::Command::Team { .. })
@@ -184,7 +188,9 @@ pub fn invoke(args: Vec<String>, confirmed: bool, changes: bool) -> Result<()> {
             | workflow::Execution::LeadReview { .. },
         ) if confirmed => organization::director()?,
         _ => {
-            return Err("requires a trusted operator action; no model execution or approval".into());
+            return Err(
+                "requires a trusted operator action; no model execution or approval".into(),
+            );
         }
     }
     commands::execute(action, parsed.at_revision)

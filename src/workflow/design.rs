@@ -529,6 +529,7 @@ fn project_brief(p: &Project, opts: &Design, focus: Option<&Ids>, planning: bool
         "revision":p.revision,"integration":p.integration,"goals":p.goals,
         "scope":opts.scope,"max_domains":opts.max_domains,"max_tasks":opts.max_tasks,
         "nodes":nodes,"tasks":tasks,
+        "tools":p.catalog(focus),"graph_evidence":focus.map(|ids|p.lessons(ids,None,4)),
         "contracts":p.contracts.iter().filter(|(_,v)| v.last().is_some_and(|r| relevant(&r.nodes)))
             .map(|(id,v)| (id, (v.len(),v.last()))).collect::<BTreeMap<_,_>>(),
         "decisions":p.decisions.iter().filter(|(_,v)| v.last().is_some_and(|r| relevant(&r.nodes)))
@@ -768,6 +769,7 @@ Project (relevant slice): {prior}{architecture}"#
         let candidates = serde_json::to_string(&routes.worker_candidates)?;
         format!(
             r#"Plan only NEW isolated Worker tasks up to task_limit. Split independent graph outcomes into disjoint writable scopes for parallel scheduling. Keep shared changes with one owner. Use needs only for real prerequisites, without cycles. Respect active work. Give exclusions, observable acceptance, positive seconds and minimal paths. Separate any test authoring into a test Worker scope. Do not run tests or implement anything as Lead. The verifier owns execution. Leave cross-domain ordering to the Director.
+Derive work from the graph and graph_evidence. Reuse results before tools. For repeated deterministic work propose ONE script task on a dedicated provider node, with consumers linked via uses. Respect existing builders. Identify its inputs, exclusions and acceptance; operator reservation and approval are separate.
 Task format: {{"id":"...","goal":"...","exclusions":"...","accept":"...","nodes":["..."],"scope":["path"],"seconds":600,"needs":[]}}
 Worker candidates in priority order (data only): {candidates}
 Omit choice to use the default. If another listed candidate fits this task better, add "choice":{{"model":"exact candidate id","reason":"task-specific rationale"}} to that task. Use shareable hints only as evidence. Do not quote them. No choice if the list is empty."#

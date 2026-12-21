@@ -63,6 +63,7 @@ pub(super) fn execute_wave(
     // Both the tier and its availability may change while the Lead is working.
     let routes = crate::ModelRoutes::load()?;
     let policy = routes.worker_policy(model)?;
+    super::assets::prime(&mut store, ids)?;
     let cursor = store.state.log.len();
     let jobs = ids
         .iter()
