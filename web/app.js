@@ -1101,8 +1101,8 @@ function renderGraph(data, vis, matched) {
       'aria-label': `节点 ${id}，领域 ${domain}，类型 ${kind}${id === selectedNode ? '，已选中' : ''}`,
     });
     g.appendChild(svgEl('title', {}, desc ? `${id}\n${domain} · ${kind}\n${desc}` : `${id}\n${domain} · ${kind}`));
-    g.appendChild(svgEl('rect', { class: 'node-box', x: 0, y: 0, width: NODE_W, height: NODE_H, rx: 10 }));
-    g.appendChild(svgEl('rect', { class: 'node-accent', x: 0, y: 10, width: 4, height: NODE_H - 20, rx: 2 }));
+    g.appendChild(svgEl('rect', { class: 'node-box', x: 0, y: 0, width: NODE_W, height: NODE_H }));
+    g.appendChild(svgEl('rect', { class: 'node-accent', x: 0, y: 10, width: 2, height: NODE_H - 20 }));
     g.appendChild(svgEl('text', { class: 'node-id', x: 16, y: 25 }, clipText(id, 22)));
     g.appendChild(svgEl('text', { class: 'node-sub', x: 16, y: 44 }, clipText(`${domain} · ${kind}`, 28)));
     nodeLayer.appendChild(g);
