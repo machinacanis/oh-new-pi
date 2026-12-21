@@ -37,8 +37,9 @@ const model = createServer(async (req, res) => {
     if (step === 2) await release.promise;
     if (step === 3) await finish.promise;
     if (step < 3) {
-      const name = step === 1 ? 'read' : 'bash';
-      const input = step === 1 ? { path: id + '.txt' } : { command: `echo done >> ${id}.txt && onp handoff 'verified ${id}'` };
+      const name = step === 1 ? 'read' : 'onp';
+      const input = step === 1 ? { path: id + '.txt' } : { args: ['handoff', `verified ${id}`],
+        files: [{ path: id + '.txt', content: `record-${id}-visible\ndone\n` }] };
       delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + step, type: 'function', function: { name, arguments: JSON.stringify(input) } }] };
     }
   }

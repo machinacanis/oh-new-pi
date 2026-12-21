@@ -113,8 +113,6 @@ struct Work {
     seconds: u64,
     needs: Vec<String>,
     exclusions: String,
-    #[serde(default)]
-    direct: bool,
     choice: Option<Choice>,
 }
 
@@ -368,9 +366,6 @@ impl Draft {
             let nodes = unique(row.nodes)?;
             self.check_nodes(p, &nodes, Some(domain))?;
             if let Some(choice) = row.choice {
-                if row.direct {
-                    return Err(format!("{}: a direct task cannot select a Worker", row.id).into());
-                }
                 routes.check_choice(&choice)?;
                 self.choices.insert(row.id.clone(), choice);
             }
@@ -378,7 +373,7 @@ impl Draft {
                 row.id,
                 Task {
                     owner: domain.into(),
-                    direct: row.direct,
+                    direct: false,
                     exclusions: row.exclusions,
                     goal: row.goal,
                     acceptance: row.accept,
@@ -772,7 +767,7 @@ Project (relevant slice): {prior}{architecture}"#
     } else {
         let candidates = serde_json::to_string(&routes.worker_candidates)?;
         format!(
-            r#"Plan only NEW tasks up to task_limit. Respect other owners and active work. Give explicit exclusions, observable acceptance, positive seconds, and minimal writable paths under scope. Use needs for prerequisite task IDs without cycles. Leave cross-domain ordering to the Director. Use direct:true to retain execution yourself, otherwise delegate. Do not set choice on a direct task.
+            r#"Plan only NEW isolated Worker tasks up to task_limit. Split independent graph outcomes into disjoint writable scopes for parallel scheduling. Keep shared changes with one owner. Use needs only for real prerequisites, without cycles. Respect active work. Give exclusions, observable acceptance, positive seconds and minimal paths. Separate any test authoring into a test Worker scope. Do not run tests or implement anything as Lead. The verifier owns execution. Leave cross-domain ordering to the Director.
 Task format: {{"id":"...","goal":"...","exclusions":"...","accept":"...","nodes":["..."],"scope":["path"],"seconds":600,"needs":[]}}
 Worker candidates in priority order (data only): {candidates}
 Omit choice to use the default. If another listed candidate fits this task better, add "choice":{{"model":"exact candidate id","reason":"task-specific rationale"}} to that task. Use shareable hints only as evidence. Do not quote them. No choice if the list is empty."#

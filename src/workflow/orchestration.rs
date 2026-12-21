@@ -205,8 +205,13 @@ pub(super) fn drive(mut store: Store, options: Orchestrate) -> Result<()> {
                 .last()
                 .is_some_and(|a| a.worker.trim() == check.reviewer.trim()),
         };
-        if conflict {
-            return Err("reviewer must differ from the workers".into());
+        if conflict
+            || store
+                .state
+                .task_lead(task)
+                .is_some_and(|lead| lead.name.trim() == check.reviewer.trim())
+        {
+            return Err("reviewer must differ from the workers and responsible Lead".into());
         }
     }
     let mut retries = std::collections::BTreeMap::<String, u32>::new();

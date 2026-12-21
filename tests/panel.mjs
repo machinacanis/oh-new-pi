@@ -104,15 +104,15 @@ const server = createServer(async (req, res) => {
     else if (!body.includes(chatGoal)) delta.content = body.includes(query) ? 'Folder query answered' : 'Discussing offline orders';
     else if (directorRequest.includes('ONP brief (project data')) delta.content = 'Continuing the same project';
     else if (messages.some(message => message.role === 'tool')) delta.content = 'Project recorded';
-    else command = `onp init --map - -- '${chatGoal}' <<'GRAPH'\n${JSON.stringify(chatMap)}\nGRAPH`;
+    else command = { args: ['init', '--map', '-', '--', chatGoal], input: JSON.stringify(chatMap) };
   } else if (!wrote && body.includes(goal)) {
     assert.equal(JSON.parse(body).model, 'workerprobe');
     assert.equal(JSON.parse(body).reasoning_effort, 'low');
     wrote = true;
     await releaseWorker.promise;
-    command = `echo 'export const total = 12' > total.ts && onp handoff 'calculated order total'`;
+    command = { args: ['handoff', 'calculated order total'], files: [{ path: 'total.ts', content: 'export const total = 12\n' }] };
   }
-  if (command) delta.tool_calls = [{ index: 0, id: 'call_1', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } }];
+  if (command) delta.tool_calls = [{ index: 0, id: 'call_1', type: 'function', function: { name: 'onp', arguments: JSON.stringify(command) } }];
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   const emit = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: 'chatcmpl-test',
     object: 'chat.completion.chunk', created: 1000, model: request.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
@@ -181,10 +181,10 @@ async function check(action, result, mode) {
       await until('check settings loaded', selected('沿用上次验收设置'));
       await open('更换命令或验收人', 'Down');
     }
-    await answer('可信验收命令', mode === 'change' ? 'grep -q total total.ts' : '["grep","-q","total = 12","total.ts"]');
+    await answer('可信验收命令', '["grep","-q","total = 12","total.ts"]');
     await answer('独立验收人', 'tester');
   }
-  await until('confirm check', screen => dialog(screen) && screen.includes('tester') && screen.includes(mode === 'change' ? '"total"' : 'total = 12'));
+  await until('confirm check', screen => dialog(screen) && screen.includes('tester') && screen.includes('total = 12'));
   send('Enter');
   await until(result, screen => !dialog(screen) && screen.includes(mode === 'change' ? result : `total  ·  ${result}`));
 }
@@ -535,6 +535,9 @@ modelRoles: {default: lab/panelprobe, smol: lab/panelprobe, slow: lab/panelprobe
   await until('one-time query', screen => screen.includes('Folder query answered'));
   assert.equal(existsSync(join(chat, '.omp/onp/project.json')), false);
   await submit(`${chatGoal}，先把分工理出来。`);
+  await until('human authorization', screen => screen.includes('授权本次 ONP 操作'));
+  assert.equal(existsSync(join(chat, '.omp/onp/project.json')), false);
+  send('Enter');
   await until('project creation', screen => screen.includes('Project recorded') && screen.includes('执行前需登记 Git 基线'));
   const created = chatCli('status');
   assert.equal(created.goal, chatGoal);

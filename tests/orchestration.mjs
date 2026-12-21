@@ -40,7 +40,7 @@ const handbacks = new Map();
 const pages = { solo: 'design+data', visual: 'design', data: 'data', delegated: 'design+data' };
 function frontend({ messages, model }, prompt, card, res) {
   const review = prompt.includes('ONP_REVIEW');
-  const direct = prompt.includes('yourself as the appointed Lead');
+  const probing = card?.scope?.includes('scratch');
   const event = prompt.match(/ONP_LEAD_(DISPATCH|HANDBACK) (.*)/);
   const { id } = card ?? {};
   const result = messages.find(m => m.role === 'tool');
@@ -53,13 +53,13 @@ function frontend({ messages, model }, prompt, card, res) {
     assert.equal(data.lead, 'Delta');
     if (event[1] === 'DISPATCH') {
       const decisions = data.tasks.map(({ id }) => {
-        assert.ok(['data', 'delegated'].includes(id));
+        assert.ok(Object.hasOwn(pages, id));
         return { task: id, action: 'delegate', reason: 'Independent page work', guidance: 'Keep to page scope' };
       });
       return { content: JSON.stringify({ decisions }) };
     }
     const { task, phase, candidate, handoff } = data;
-    assert.ok(['data', 'delegated'].includes(task));
+    assert.ok(Object.hasOwn(pages, task));
     if (phase !== 'handback') {
       assert.ok(['blocked', 'budget'].includes(phase));
       return { content: JSON.stringify({ action: 'escalate', summary: 'Director intervention required' }) };
@@ -72,7 +72,7 @@ function frontend({ messages, model }, prompt, card, res) {
     return { content: JSON.stringify({ action: 'ready', summary: 'Page inspected; independent review required' }) };
   }
   if (review) {
-    if (['data', 'delegated'].includes(id)) assert.equal(handbacks.get(id), card.candidate);
+    assert.equal(handbacks.get(id), card.candidate);
     assert.equal(model, 'alt');
     assert.doesNotMatch(prompt, /private-delivery|exploration-found/);
     if (!result) return tool('read', { path: id });
@@ -81,9 +81,10 @@ function frontend({ messages, model }, prompt, card, res) {
   }
   if (!prompt.includes('Execute this assignment')) return { content: 'complete' };
   assert.ok(Object.hasOwn(pages, id), prompt);
-  assert.equal(model, direct ? 'alt' : 'loop');
+  assert.equal(model, 'loop');
   if (result) {
-    if (id === 'data' && direct) {
+    if (id === 'data' && probing) {
+      if (messages.filter(m => m.role === 'tool').length === 1) return tool('onp', { args: ['finding','exploration-found','--evidence','scratch:1'] });
       exploring.resolve(res);
       return;
     }
@@ -91,15 +92,14 @@ function frontend({ messages, model }, prompt, card, res) {
   }
   frontendRequests.push([id, model]);
   assert.doesNotMatch(prompt, /private-delivery/);
-  if (id === 'data' && direct) {
-    return tool('bash', { command: `test "$ONP_ROLE" = lead && onp context && echo probe > scratch && onp checkpoint && onp finding exploration-found --evidence 'scratch:1'` });
+  if (id === 'data' && probing) {
+    return tool('onp', { args: ['checkpoint'], files: [{path:'scratch',content:'probe\n'}] });
   }
   if (id === 'data') {
     assert.match(prompt, /exploration-found/);
     assert.deepEqual(card.scope, ['data']);
   }
-  const role = direct ? 'lead' : 'worker';
-  return tool('bash', { command: `test "$ONP_ROLE" = ${role} && test ! -e scratch && echo '${pages[id]}' > ${id} && onp handoff private-delivery` });
+  return tool('onp', { args: ['handoff','private-delivery'], files: [{path:id,content:pages[id] + '\n'}] });
 }
 const server = createServer(async (req, res) => {
   if (req.method !== 'POST') return res.end('{"data":[]}');
@@ -141,8 +141,8 @@ const server = createServer(async (req, res) => {
     if (cancel) {
       assert.match(text, /obsolete-format/);
       issuedFinding = true;
-      const command = `onp finding 'newline-required' --evidence 'alpha byte check' --experience format --version 1`;
-      delta.tool_calls = [{ index: 0, id: 'call_report', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } }];
+      const args = ['finding','newline-required','--evidence','alpha byte check','--experience','format','--version','1'];
+      delta.tool_calls = [{ index: 0, id: 'call_report', type: 'function', function: { name: 'onp', arguments: JSON.stringify({ args }) } }];
     } else {
       const { model } = request;
       assert.equal(model, task === 'beta' ? 'alt' : 'loop');
@@ -162,9 +162,8 @@ const server = createServer(async (req, res) => {
         gates.get(task).resolve();
         await proceed.promise;
       }
-      const change = task === 'combined' ? 'cat alpha beta > combined' : `echo ${task} > ${task}`;
-      const command = `${change} && onp handoff 'wrote ${task}'`;
-      delta.tool_calls = [{ index: 0, id: 'call_1', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } }];
+      const files = [{path:task,content:task === 'combined' ? 'alpha\nbeta\n' : task+'\n'}];
+      delta.tool_calls = [{ index: 0, id: 'call_1', type: 'function', function: { name: 'onp', arguments: JSON.stringify({ args:['handoff',`wrote ${task}`],files }) } }];
     }
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -379,12 +378,12 @@ async function leadDelivery() {
   const check = reviewer => ['--reviewer', reviewer, '--environment', 'local', '--', 'node', '-e', verify];
   const pipeline = (...args) => ['orchestrate', '--if-revision', String(cli('plan').revision),
     '--parallel', '2', '--role-seconds', '10', '--review-model', 'lab/alt', ...args];
-  task('solo', '--direct', '--exclusions', 'API');
+  assert.throws(() => task('solo', '--direct', '--exclusions', 'API'), /--direct/);
+  task('solo', '--exclusions', 'API');
   const before = cli('plan').revision;
-  assert.throws(() => cli('start', 'solo', 'other'), /managed dispatch/);
-  assert.throws(() => cli('dispatch', 'solo', '--model', 'lab/loop'), /appointed Lead model/);
-  assert.throws(() => cli('choose-model', 'solo', 'lab/loop', '--reason', 'cheap'), /appointed Lead model/);
-  assert.throws(() => cli(...pipeline(...check('Delta'))), /reviewer must differ/);
+  assert.throws(() => cli('start', 'solo', 'Delta'), /Lead execution/);
+  assert.throws(() => cli('transfer','solo','--to','lead','--reason','shortcut'), /lead/);
+  assert.throws(() => cli(...pipeline(...check('lab/loop'))), /reviewer must differ/);
   const unavailable = { ...env, HOME: join(root, 'missing-lead') };
   const missing = join(unavailable.HOME, '.config/onp/models');
   mkdirSync(missing, { recursive: true });
@@ -396,7 +395,7 @@ async function leadDelivery() {
   } finally { await stopUnavailable(); }
   assert.equal(cli('plan').revision, before);
   assert.equal(cli('status').reserved_ms, 0);
-  // This host has no usable Worker. A direct-only wave still runs and is reviewed.
+  // Absence of Workers never turns the only Lead into an executor.
   const isolated = { ...env, HOME: join(root, 'lead-only') };
   const config = join(isolated.HOME, '.config/onp/models');
   mkdirSync(config, { recursive: true });
@@ -404,23 +403,21 @@ async function leadDelivery() {
     tiers: [{ name: 'offline', models: [{ id: 'lab/retired' }] }, { name: 'design', models: [{ id: 'lab/alt' }] }] }));
   const stop = await startHost(binary, isolated, ['alt']);
   try {
-    const preview = await invoke(isolated, 'worker-models', 'solo');
-    assert.deepEqual(preview.candidates, []);
-    assert.deepEqual(preview.choices.solo, { model: 'lab/alt', source: 'appointment', reason: 'visual quality' });
-    const solo = await invoke(isolated, ...pipeline(...check('qa')));
-    assert.equal(solo.events.review, 1);
-    assert.equal(solo.events['role-start'], 1);
-    assert.equal(solo.reserved_ms, 0);
-    assert.deepEqual(frontendRequests, [['solo', 'alt']]);
+    await assert.rejects(invoke(isolated, ...pipeline(...check('qa'))), /no available model|no Worker|unavailable/);
+    assert.deepEqual(frontendRequests, []);
   } finally { await stop(); }
 
-  task('data', '--direct', '--scope', 'scratch', '--exclusions', 'visual design');
+  const solo = await invoke(env, ...pipeline(...check('qa')));
+  assert.equal(solo.events.review, 1);
+  assert.equal(solo.reserved_ms, 0);
+  assert.deepEqual(frontendRequests, [['solo', 'loop']]);
+  task('data', '--scope', 'scratch', '--exclusions', 'visual design');
   const transfer = ['transfer', 'data', '--to', 'worker', '--scope', 'data', '--reason', 'probe complete', '--exclusions', 'scratch'];
   const dispatch = assert.rejects(invoke(env, 'dispatch', 'data'), /Workspace retained|claimed/);
   const held = await Promise.race([exploring.promise, dispatch]);
-  assert.ok(held, 'direct execution must reach the provider after recording findings');
+  assert.ok(held, 'Worker must reach the provider after recording findings');
   const [first] = cli('history', 'data').task.attempts;
-  assert.equal(first.worker, 'Delta');
+  assert.equal(first.worker, 'lab/loop');
   assert.equal(first.findings[0].text, 'exploration-found');
   assert.equal(run('git', 'show', `${first.checkpoint}:scratch`), 'probe\n');
   assert.throws(() => cli('return', 'data', first.id, 'early', '--stopped'), /still running/);
@@ -441,17 +438,17 @@ async function leadDelivery() {
   assert.throws(() => cli('return', 'data', first.id, 'again', '--stopped'), /not the active/);
   assert.equal(cli('plan').revision, revision);
   assert.equal(cli('status').reserved_ms, 0);
-  task('visual', '--direct', '--exclusions', 'data');
+  task('visual', '--exclusions', 'data');
   task('delegated', '--exclusions', 'API');
   const result = await invoke(env, ...pipeline('--release', ...check('qa')));
   assert.equal(result.reserved_ms, 0);
   assert.equal(result.events.review, 3);
-  assert.deepEqual([...handbacks.keys()].sort(), ['data', 'delegated']);
+  assert.deepEqual([...handbacks.keys()].sort(), Object.keys(pages).sort());
   assert.equal(result.integration, result.stable);
-  assert.deepEqual(frontendRequests.slice(1).sort(), [['data', 'alt'], ['data', 'loop'], ['delegated', 'loop'], ['visual', 'alt']]);
+  assert.deepEqual(frontendRequests.slice(1).sort(), [['data', 'loop'], ['data', 'loop'], ['delegated', 'loop'], ['visual', 'loop']]);
   const { samples } = cli('observations');
   const prior = samples.find(s => s.attempt === first.id);
-  assert.equal(prior.direct, true);
+  assert.equal(prior.direct, false);
   assert.equal(prior.responsible, 'Delta');
   assert.equal(prior.context.findings, 1);
   assert.ok(prior.settled_ms > 0);
@@ -459,15 +456,14 @@ async function leadDelivery() {
   for (const [id, expected] of Object.entries(pages)) {
     assert.equal(run('git', 'show', `${result.stable}:${id}`), `${expected}\n`);
     const sample = samples.filter(s => s.task === id).at(-1);
-    const direct = id === 'solo' || id === 'visual';
-    assert.equal(sample.direct, direct);
+    assert.equal(sample.direct, false);
     assert.equal(sample.responsible, 'Delta');
-    assert.equal(sample.worker, direct ? 'Delta' : 'lab/loop');
-    assert.deepEqual(sample.execution.models, [direct ? 'lab/alt' : 'lab/loop']);
+    assert.equal(sample.worker, 'lab/loop');
+    assert.deepEqual(sample.execution.models, ['lab/loop']);
     assert.equal(sample.execution.restored_checkpoint, false);
     assert.ok(sample.settled_ms > 0);
     assert.deepEqual(sample.checks.map(c => [c.action, c.reviewer]), [['review', 'qa'], ['accept', 'qa'], ['merge', 'qa']]);
   }
-  assert.throws(() => cli('release', ...check('Delta')), /independent/);
-  console.log('Appointed Lead execution, interrupted exploration, scoped transfer and independent page reviews passed');
+  assert.throws(() => cli('release', ...check('lab/loop')), /independent/);
+  console.log('Worker isolation, interrupted exploration, scoped transfer and Lead handbacks passed');
 }

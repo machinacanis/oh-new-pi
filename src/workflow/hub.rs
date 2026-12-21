@@ -140,7 +140,7 @@ pub(super) fn workers(jobs: &[Assignment]) -> Result<()> {
         .iter()
         .map(|j| {
             json!({"task":j.id,"attempt":j.key,"model":j.model,
-        "role":if j.direct {"lead"} else {"worker"},"responsible":j.responsible,"managed":j.managed})
+        "role":"worker","responsible":j.responsible,"managed":j.managed})
         })
         .collect::<Vec<_>>();
     // Do not hold the project lock while the host allocates native agent jobs.

@@ -38,6 +38,24 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
+pub fn input_digest(root: &Path, commit: &str, files: &crate::project::Ids) -> Result<String> {
+    let result = in_workspace(&mut Command::new("git"), root)
+        .args([
+            "--literal-pathspecs",
+            "ls-tree",
+            "-rz",
+            "--full-tree",
+            commit,
+            "--",
+        ])
+        .args(files)
+        .output()?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
+    }
+    Ok(blake3::hash(&result.stdout).to_hex().to_string())
+}
+
 pub fn head(root: &Path) -> Result<Option<String>> {
     if !root.join(".git").try_exists()? {
         return Ok(None);

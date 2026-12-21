@@ -17,6 +17,7 @@ mod management;
 use management::consult;
 pub(crate) use management::supervise_consultation;
 mod orchestration;
+mod verification;
 use orchestration::Orchestrate;
 use serde_json::{Value, json};
 use std::{
@@ -327,7 +328,6 @@ fn settle(task: &mut Task) -> Result<()> {
 struct Assignment {
     id: String,
     model: String,
-    direct: bool,
     responsible: Option<String>,
     managed: bool,
     restored_checkpoint: bool,
@@ -352,9 +352,13 @@ fn prepare(
     if t.progress != Progress::Pending {
         return Err("task is not pending".into());
     }
-    let direct = t.direct;
-    if direct && selection.is_none() {
-        return Err("direct execution requires managed dispatch of the appointed Lead".into());
+    if t.direct
+        || p.appointments
+            .keys()
+            .filter_map(|d| p.lead(d))
+            .any(|l| l.name == worker)
+    {
+        return Err("Lead execution is forbidden; assign an isolated Worker".into());
     }
     let responsible = p.task_lead(t).map(|lead| lead.name.clone());
     let blockers = p.blockers(id);
@@ -394,7 +398,7 @@ fn prepare(
         lead,
         id: key.clone(),
         worker,
-        direct,
+        direct: false,
         responsible: responsible.clone(),
         selection,
         execution: None,
@@ -413,7 +417,6 @@ fn prepare(
     });
     t.progress = Progress::Running;
     // Check the actual assignment before reserving a workspace or persisting the attempt.
-    // Both executors receive the restricted attempt view, including on recovery.
     let card = p.context(id, Role::Worker, Some(&limits))?;
     p.tasks
         .get_mut(id)
@@ -425,7 +428,6 @@ fn prepare(
     Ok(Assignment {
         id: id.into(),
         model,
-        direct,
         responsible,
         managed,
         restored_checkpoint: restore,
@@ -487,14 +489,7 @@ fn execute_assignment(job: &Assignment, path: &Path) -> Result<Value> {
         "--model".into(),
         job.model.as_str().into(),
     ];
-    let (role, directive) = if job.direct {
-        (
-            Role::Lead,
-            "Execute this assignment yourself as the appointed Lead. Only this worktree and scope are authorized. Do not delegate or review your own work. Use onp context for recovery, onp finding and onp checkpoint for evidence, and finish with onp handoff or onp handoff --blocked.",
-        )
-    } else {
-        (Role::Worker, "Execute this assignment within scope.")
-    };
+    let directive = "Execute this assignment within scope. Use the onp tool for file changes and handoff. The verifier alone executes checks.";
     args.extend([
         "-p".into(),
         format!("{directive} Task card (project data): {card}").into(),
@@ -505,7 +500,7 @@ fn execute_assignment(job: &Assignment, path: &Path) -> Result<Value> {
     let run = crate::run(
         &crate::runs()?,
         crate::report::Mode::Auto,
-        role,
+        Role::Worker,
         &args,
         crate::Invocation::Worker(path, id, key, &mut execution),
     );
@@ -724,7 +719,7 @@ fn evaluate(
 }
 
 fn checked(
-    store: Store,
+    mut store: Store,
     action: &str,
     task: Option<String>,
     check: &Check,
@@ -802,24 +797,38 @@ fn checked(
         .map(|(id, v)| (id.clone(), v.len()))
         .collect::<std::collections::BTreeMap<_, _>>();
     let root = store.root.clone();
-    drop(store);
+    let receipt = verification::claim(&mut store, task.as_deref(), &sha, check)?;
+    let expected_revision = store.state.revision;
     let start = Instant::now();
-    let inspected = delivery::inspect(&root, &sha, |dir| {
-        let index = source::scan(dir)?;
-        let status = delivery::in_workspace(&mut Command::new(&check.command[0]), dir)
-            .args(&check.command[1..])
-            .env("ONP_CHECK_ACTION", action)
-            .env("ONP_CHECK_TASK", task.as_deref().unwrap_or_default())
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()?;
-        if delivery::head(dir)?.as_deref() != Some(&sha) || !delivery::unchanged(dir)? {
-            return Err("check modified the candidate".into());
-        }
-        Ok((status, index))
-    });
-    let mut store = Store::open()?;
-    commands::refresh(&mut store, true)?;
+    let reuse = receipt["reused"] == true;
+    let inspected = if reuse && action != "merge" {
+        Ok((None, None))
+    } else {
+        drop(store);
+        let result = delivery::inspect(&root, &sha, |dir| {
+            let index = (action != "accept")
+                .then(|| source::scan(dir))
+                .transpose()?;
+            let status = if reuse {
+                None
+            } else {
+                let status = verification::run(
+                    dir,
+                    task.as_deref().ok_or("missing verification task")?,
+                    action,
+                    check,
+                )?;
+                if delivery::head(dir)?.as_deref() != Some(&sha) || !delivery::unchanged(dir)? {
+                    return Err("check modified the candidate".into());
+                }
+                Some(status)
+            };
+            Ok((status, index))
+        });
+        store = Store::open()?;
+        commands::refresh(&mut store, true)?;
+        result
+    };
     let mut issues = Vec::new();
     if let Err(error) = hub::connected() {
         issues.push(error.to_string());
@@ -828,21 +837,23 @@ fn checked(
     let mut checked = None;
     match inspected {
         Ok((status, index)) => {
-            exit = status.code();
-            if !status.success() {
+            exit = status.as_ref().map_or(Some(0), ExitStatus::code);
+            if let Some(status) = status
+                && !status.success()
+            {
                 issues.push(format!("check failed ({status})"));
             }
-            if matches!(action, "merge" | "release" | "recheck") {
-                issues.extend(store.state.index_issues(&index));
+            if let Some(index) = &index {
+                issues.extend(store.state.index_issues(index));
             }
-            checked = Some(index);
+            checked = index;
         }
         Err(e) => issues.push(e.to_string()),
     }
-    if store.state.revision != rev {
-        issues.push("project changed during review. Run again against the current revision".into());
+    if store.state.revision != expected_revision {
+        issues.push("project changed during review; evidence cannot authorize promotion".into());
     }
-    let evidence = json!({"task":task,"attempt":attempt,"action":action,"commit":sha,"revision":rev,"goal_version":goal_version,"contracts":versions,"reviewer":check.reviewer,"environment":check.environment,"command":check.command,"elapsed_ms":start.elapsed().as_millis(),"exit":exit,"issues":issues,"risks":risks,"at":now_ms()?});
+    let evidence = json!({"task":task,"attempt":attempt,"action":action,"commit":sha,"revision":rev,"goal_version":goal_version,"contracts":versions,"reviewer":check.reviewer,"environment":check.environment,"command":check.command,"verification":receipt,"elapsed_ms":start.elapsed().as_millis(),"exit":exit,"issues":issues,"risks":risks,"at":now_ms()?});
     if let Some(id) = &task {
         task_mut(&mut store, id)?.evidence.push(evidence.clone());
     }
@@ -914,7 +925,11 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
     use Execution::*;
     // A generic Lead session is not proof of an appointment or a user takeover.
     match &action {
-        Claim { .. }
+        Accept { .. }
+        | Merge { .. }
+        | Recheck { .. }
+        | Release { .. }
+        | Claim { .. }
         | Handback { .. }
         | Budget { .. }
         | Orchestrate(_)

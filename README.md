@@ -19,6 +19,8 @@ onp --version
 
 扩展随启动器分发，无需额外安装 npm 依赖。隔离工作树和集成交付需要支持 `git merge-tree --write-tree` 的 Git、已配置的提交身份和可用的基线提交。
 
+受管模式中模型不能使用 Shell、通用代码执行、原生写入或自行派生子任务。Director 提议，用户在宿主确认，Lead 只读分工和复核，Worker 在独立工作树内实现。只有验证器能按图运行已指定的验收程序。Linux 验证器需要 `/usr/bin/bwrap` 和可用的用户命名空间；缺少隔离条件时拒绝执行。见[验收与交付](docs/usage.md#验收与交付)。
+
 更新时在新版源码目录重新执行安装命令。`cargo uninstall onp` 卸载 CLI，保留项目和运行记录。旧版用户请先阅读[迁移说明](docs/usage.md#从旧版迁移)。
 
 ## 快速开始
