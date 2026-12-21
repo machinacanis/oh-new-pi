@@ -9,8 +9,6 @@ use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, BufReader},
     num::NonZeroUsize,
     path::Path,
 };
@@ -22,6 +20,14 @@ pub struct TaskInput {
     goal: String,
     #[arg(long)]
     owner: String,
+    /// Explicit non-goals. Required before dispatch in an appointed domain.
+    #[arg(long, default_value = "")]
+    #[serde(default)]
+    exclusions: String,
+    /// Reserve execution for the appointed Lead.
+    #[arg(long)]
+    #[serde(default)]
+    direct: bool,
     #[arg(long)]
     accept: String,
     #[arg(long = "node", required = true)]
@@ -49,6 +55,8 @@ impl TaskInput {
             self.id.clone(),
             Task {
                 owner: self.owner,
+                exclusions: self.exclusions,
+                direct: self.direct,
                 goal: self.goal,
                 acceptance: self.accept,
                 nodes: self.nodes.into_iter().collect(),
@@ -70,11 +78,7 @@ impl TaskInput {
 
 pub fn batch(path: &Path) -> Result<()> {
     // Read the entire input before taking the project lock, including slow pipes.
-    let rows: Vec<TaskInput> = if path == Path::new("-") {
-        serde_json::from_reader(io::stdin().lock())?
-    } else {
-        serde_json::from_reader(BufReader::new(File::open(path)?))?
-    };
+    let rows: Vec<TaskInput> = crate::mapping::read_json(path)?;
     if rows.is_empty() {
         return Err("expected a nonempty JSON array of tasks".into());
     }
@@ -112,7 +116,7 @@ fn event_page<'a>(
 }
 
 fn affected_tasks(event: &Value) -> Option<&Vec<Value>> {
-    let key = if event["action"] == "scan" {
+    let key = if event["action"] == "scan" || event["detail"]["phase"].is_string() {
         "tasks"
     } else {
         "affected"
@@ -124,13 +128,45 @@ pub(crate) fn event_summary(event: &Value, include_affected: bool) -> Value {
     let detail = &event["detail"];
     let mut row = json!({"revision": event["revision"], "action": event["action"]});
     for key in [
-        "id", "task", "version", "attempt", "commit", "blocked", "topic", "exit", "agent", "job",
+        "id",
+        "task",
+        "version",
+        "attempt",
+        "commit",
+        "blocked",
+        "topic",
+        "exit",
+        "agent",
+        "job",
+        "domain",
+        "lead",
+        "domains",
+        "roots",
+        "created",
+        "reason",
+        "direct",
+        "phase",
+        "operation",
+        "outcome",
     ] {
         if !detail[key].is_null() {
             row[key] = detail[key].clone();
         }
     }
-    if include_affected && let Some(affected) = affected_tasks(event) {
+    if detail["phase"].is_string() && detail["tasks"].is_array() {
+        row["tasks"] = detail["tasks"].clone();
+    }
+    if let Some(hub) = detail.get("hub") {
+        row["agent"] = hub["agent"].clone();
+        row["job"] = hub["job"].clone();
+    }
+    if event["action"] == "lead-review" {
+        row["summary"] = detail["summary"].clone();
+    }
+    if include_affected
+        && !detail["phase"].is_string()
+        && let Some(affected) = affected_tasks(event)
+    {
         row["affected"] = json!(affected);
     }
     if event["action"] == "check-failed" {
@@ -160,6 +196,11 @@ pub fn overlaps(a: &Task, b: &Task) -> bool {
     })
 }
 
+// Only exact assignments are decisive. The Lead evaluates similar goals on related nodes.
+fn same_delivery(a: &Task, b: &Task) -> bool {
+    a.goal.trim() == b.goal.trim() && a.nodes == b.nodes
+}
+
 #[derive(Serialize)]
 pub struct Plan<'a> {
     revision: u64,
@@ -169,6 +210,26 @@ pub struct Plan<'a> {
 }
 
 impl Project {
+    pub fn division_issues(&self, id: &str) -> Vec<String> {
+        let task = &self.tasks[id];
+        let mut issues = Vec::new();
+        if self.task_lead(task).is_none() {
+            if task.direct {
+                issues.push("direct execution requires an appointed Lead for one domain".into());
+            }
+            return issues;
+        }
+        if task.exclusions.trim().is_empty() {
+            issues.push("missing task exclusions: clarify non-goals with the Lead".into());
+        }
+        for (other, t) in &self.tasks {
+            if other != id && (t.active().is_some() || t.claimed) && same_delivery(task, t) {
+                issues.push(format!("duplicate delivery held by {other}"));
+            }
+        }
+        issues
+    }
+
     pub fn plan(&self, domain: Option<&str>, parallel: usize) -> Result<Plan<'_>> {
         let priorities = self.priorities()?;
         let pending = self.pending_decisions();
@@ -202,12 +263,17 @@ impl Project {
             let cost = task.seconds * 1000;
             if available.is_some_and(|ms| ms - plan.reserve_ms < cost) {
                 plan.deferred.insert(id, "budget".into());
-            } else if let Some(other) = plan
-                .selected
-                .iter()
-                .find(|other| overlaps(task, &self.tasks[**other]))
-            {
-                plan.deferred.insert(id, format!("scope held by {other}"));
+            } else if let Some(reason) = plan.selected.iter().find_map(|other| {
+                let selected = &self.tasks[*other];
+                if overlaps(task, selected) {
+                    Some(format!("scope held by {other}"))
+                } else if same_delivery(task, selected) && self.task_lead(task).is_some() {
+                    Some(format!("duplicate delivery held by {other}"))
+                } else {
+                    None
+                }
+            }) {
+                plan.deferred.insert(id, reason);
             } else {
                 plan.selected.push(id);
                 plan.reserve_ms = plan
@@ -239,7 +305,13 @@ impl Project {
             .iter()
             .rev()
             .take_while(move |e| e["action"] != "start" || e["detail"]["attempt"] != attempt)
-            .filter(move |e| e["action"] == "notify" && e["detail"]["attempt"] == attempt))
+            .filter(move |e| {
+                let detail = &e["detail"];
+                (e["action"] == "notify" && detail["attempt"] == attempt)
+                    || detail["recipients"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == attempt))
+            }))
     }
 
     pub fn updates(&self, attempt: &str, since: u64, limit: NonZeroUsize) -> Result<Value> {
@@ -274,6 +346,9 @@ impl Project {
             task.is_none_or(|id| {
                 let detail = &event["detail"];
                 detail["task"] == id
+                    || detail["created"]
+                        .as_array()
+                        .is_some_and(|tasks| tasks.iter().any(|t| t == id))
                     || affected_tasks(event).is_some_and(|tasks| tasks.iter().any(|t| t == id))
             })
         });
@@ -290,7 +365,15 @@ impl Project {
     pub fn summary(&self, since: u64) -> Result<Value> {
         let events = self.events_since(since)?;
         let mut counts = BTreeMap::new();
+        let mut reports = BTreeMap::<&str, BTreeMap<&str, &Value>>::new();
         for event in events {
+            let detail = &event["detail"];
+            if event["action"] == "lead-review"
+                && let (Some(domain), Some(id)) =
+                    (detail["domain"].as_str(), detail["task"].as_str())
+            {
+                reports.entry(domain).or_default().insert(id, detail);
+            }
             let action = event["action"].as_str().ok_or("missing event action")?;
             *counts.entry(action).or_insert(0usize) += 1;
         }
@@ -313,7 +396,7 @@ impl Project {
         Ok(
             json!({"since":since,"revision":self.revision,"events":counts,"goal_version":self.goals.len(),
             "integration":self.integration,"stable":self.stable,"last_release_check":self.last_release_check(),
-            "spent_ms":spent,"reserved_ms":reserved,"tasks":work}),
+            "spent_ms":spent,"reserved_ms":reserved,"tasks":work,"lead_reports":reports}),
         )
     }
 

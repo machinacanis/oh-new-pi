@@ -1,9 +1,13 @@
 mod commands;
 mod context;
 mod delivery;
+mod knowledge;
+mod mapping;
+mod organization;
 mod project;
 mod report;
 mod schedule;
+mod selection;
 mod skills;
 mod source;
 mod workflow;
@@ -21,7 +25,9 @@ use std::process::{self, Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const PLUGIN: &str = include_str!("../omp/onp.ts");
+const HUB: &str = include_str!("../omp/hub.ts");
 const PANEL: &str = include_str!("../omp/panel.ts");
+const MODELS: &str = include_str!("../omp/models.ts");
 
 #[derive(Parser)]
 #[command(
@@ -56,8 +62,8 @@ enum Cli {
     },
     /// List runs, newest first.
     List,
-    /// Show local totals and workflow decisions.
-    Report { id: RunId },
+    /// Save a project feedback JSON file. With a run ID, print that run's totals.
+    Report { id: Option<RunId> },
     /// Append a human assessment. Notes stay local.
     Feedback {
         id: RunId,
@@ -99,6 +105,122 @@ fn runs() -> Result<PathBuf> {
     Ok(base.join("onp/runs"))
 }
 
+// A command inherited from a closed session must not revive its authority.
+fn require_host() -> Result<()> {
+    let missing = "This command requires an active OMP session. Start onp and use /onp.";
+    let events = env::var_os("ONP_EVENTS").ok_or(missing)?;
+    let file = File::open(events).map_err(|_| missing)?;
+    match file.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        Ok(()) => Err(missing.into()),
+    }
+}
+
+fn model_dir() -> Result<PathBuf> {
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(".config")))
+        .ok_or("cannot locate user configuration")?;
+    Ok(config.join("onp/models"))
+}
+
+#[derive(serde::Deserialize)]
+struct ModelRoutes {
+    current: Option<String>,
+    routes: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    available: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    efforts: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, rename = "workerCandidates")]
+    worker_candidates: Vec<selection::Candidate>,
+    #[serde(default, rename = "leadCandidates")]
+    lead_candidates: Vec<selection::Candidate>,
+}
+
+impl ModelRoutes {
+    fn supports(&self, route: &str) -> bool {
+        self.available.contains(route)
+            || route.rsplit_once(':').is_some_and(|(model, effort)| {
+                self.available.contains(model)
+                    && self
+                        .efforts
+                        .get(model)
+                        .is_some_and(|levels| levels.iter().any(|s| s == effort))
+            })
+    }
+
+    fn check_lead_model(&self, model: &str) -> Result<()> {
+        if !self.supports(model)
+            || (self.routes.contains_key("lead")
+                && !self
+                    .lead_candidates
+                    .iter()
+                    .any(|candidate| candidate.id == model))
+        {
+            return Err(format!(
+                "{model} is unavailable or outside the assigned Lead tier. Check /onp model"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn load() -> Result<Self> {
+        let path = PathBuf::from(env::var_os("ONP_EVENTS").ok_or("missing OMP session")?)
+            .with_file_name("routes.json");
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    fn select<'a>(
+        &'a self,
+        role: skills::Role,
+        explicit: Option<&'a str>,
+        default: Option<&'a str>,
+    ) -> Result<Option<&'a str>> {
+        let name = role.name();
+        let route = if explicit.is_some() {
+            explicit
+        } else {
+            match self.routes.get(&name) {
+                Some(id) => id.as_deref(),
+                None if matches!(role, skills::Role::Reviewer) => return Ok(None),
+                None => default.or(self.current.as_deref()),
+            }
+        };
+        if let Some(id) = route {
+            // Keep legacy unqualified overrides. Never let OMP clamp an explicit effort.
+            if !id.contains(':') || self.supports(id) {
+                return Ok(Some(id));
+            }
+        }
+        Err(format!("no available model for {name}. Check /onp model").into())
+    }
+}
+
+// Only managed invocations use ONP routes. Interactive OMP arguments pass through verbatim.
+fn managed_effort(args: &[OsString]) -> Result<Option<(usize, &str, &str)>> {
+    let index = args
+        .iter()
+        .position(|arg| arg == "--model")
+        .ok_or("missing managed model")?
+        + 1;
+    let route = args[index].to_str().ok_or("invalid model id")?;
+    let Some((model, effort)) = route.rsplit_once(':') else {
+        return Ok(None);
+    };
+    let routes = ModelRoutes::load()?;
+    if routes.available.contains(route) {
+        return Ok(None); // A literal catalog ID (for example, a tagged local model).
+    }
+    if !routes.supports(route) {
+        return Err(format!("unavailable model or effort: {route}. Check /onp model").into());
+    }
+    Ok(Some((index, model, effort)))
+}
+
 fn valid_id(id: &str) -> bool {
     id.split_once('-').is_some_and(|(time, pid)| {
         [time, pid]
@@ -120,10 +242,12 @@ fn append(path: &Path, value: &impl Serialize) -> Result<()> {
 
 enum Invocation<'a> {
     Interactive,
-    Worker(&'a Path, &'a str, &'a str),
+    Worker(&'a Path, &'a str, &'a str, &'a mut selection::Execution),
     Consultation {
+        id: &'a str,
         dir: &'a Path,
         reply: &'a Path,
+        execution: &'a mut selection::Execution,
         revision: u64,
         deadline: u64,
     },
@@ -139,6 +263,11 @@ fn run(
     if forwarded.iter().any(|arg| arg == "--no-tools") {
         return Err("OMP --no-tools disables the ONP extension".into());
     }
+    let requested = if matches!(invocation, Invocation::Interactive) {
+        None
+    } else {
+        managed_effort(forwarded)?
+    };
     let started = now_ms()?;
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -162,27 +291,42 @@ fn run(
     let plugin = dir.join("onp.ts");
     let events = dir.join("events.jsonl");
     fs::write(&plugin, PLUGIN)?;
+    let hub = dir.join("hub.ts");
+    fs::write(&hub, HUB)?;
     let panel = dir.join("panel.ts");
     fs::write(&panel, PANEL)?;
-    File::create_new(&events)?;
+    let models = dir.join("models.ts");
+    fs::write(&models, MODELS)?;
+    let lease = File::create_new(&events)?;
+    lease.lock()?;
     let run = Run {
         mode,
         started,
         version: env!("CARGO_PKG_VERSION").into(),
     };
     fs::write(dir.join("run.json"), serde_json::to_vec(&run)?)?;
+    fs::write(dir.join("role"), role.name())?;
     eprintln!("onp run {id} ({mode})");
     let clock = Instant::now();
     let mut command = Command::new("omp");
-    if !forwarded
-        .iter()
-        .any(|arg| arg == "--cwd" || arg.as_encoded_bytes().starts_with(b"--cwd="))
-    {
-        let cwd = env::current_dir()?;
+    let explicit_cwd = forwarded.iter().enumerate().find_map(|(i, arg)| {
+        if arg == "--cwd" {
+            forwarded.get(i + 1).map(Path::new)
+        } else {
+            arg.to_str()?.strip_prefix("--cwd=").map(Path::new)
+        }
+    });
+    let cwd = env::current_dir()?;
+    if explicit_cwd.is_none() {
         command.arg("--cwd").arg(match invocation {
             Invocation::Interactive => cwd.as_path(),
             Invocation::Worker(dir, ..) | Invocation::Consultation { dir, .. } => dir,
         });
+    }
+    if matches!(invocation, Invocation::Interactive)
+        && let Err(error) = report::session(&dir, explicit_cwd.unwrap_or(&cwd))
+    {
+        eprintln!("onp: session telemetry not linked: {error}");
     }
     let binary = env::current_exe()?;
     if matches!(mode, Mode::Auto) {
@@ -198,23 +342,45 @@ fn run(
     command
         .arg("-e")
         .arg(&plugin)
-        .args(forwarded)
+        .env_remove("ONP_REQUESTED_EFFORT");
+    if let Some((index, model, effort)) = requested {
+        command
+            .args(&forwarded[..index])
+            .arg(model)
+            .args(["--thinking", effort])
+            .args(&forwarded[index + 1..])
+            .env("ONP_REQUESTED_EFFORT", effort);
+    } else {
+        command.args(forwarded);
+    }
+    let expected = requested.map(|(_, model, effort)| (model, effort));
+    let mut verified = true;
+    command
         .env("ONP_BIN", binary)
+        .env("ONP_MODEL_DIR", model_dir()?)
         .env("ONP_ROLE", role.name())
         .env("ONP_EVENTS", &events)
         .env("ONP_MODE", mode.to_string());
-    command.env_remove("ONP_WORKER").env_remove("ONP_REPLY");
+    command
+        .env_remove("ONP_WORKER")
+        .env_remove("ONP_REPLY")
+        .env_remove("ONP_HUB")
+        .env_remove("ONP_CHANNEL");
     let child: Result<_> = match invocation {
-        Invocation::Worker(dir, task, attempt) => {
+        Invocation::Worker(dir, task, attempt, execution) => {
             delivery::in_workspace(&mut command, dir)
                 .env("ONP_WORKER", attempt)
                 .stdin(process::Stdio::null())
                 .stdout(process::Stdio::from(std::io::stderr()));
-            workflow::supervise(&mut command, task, attempt)
+            let status = workflow::supervise(&mut command, task, attempt, &events);
+            verified = execution.observe(&events, expected);
+            status
         }
         Invocation::Consultation {
+            id,
             dir,
             reply,
+            execution,
             revision,
             deadline,
         } => {
@@ -222,12 +388,17 @@ fn run(
                 .env("ONP_REPLY", reply)
                 .stdin(process::Stdio::null())
                 .stdout(process::Stdio::null());
-            workflow::supervise_consultation(&mut command, revision, deadline)
+            let status =
+                workflow::supervise_consultation(&mut command, id, revision, deadline, &events);
+            verified = execution.observe(&events, expected);
+            status
         }
         Invocation::Interactive => command.status().map_err(Into::into),
     };
+    drop(lease);
     let elapsed_ms = clock.elapsed().as_millis() as u64;
     let exit = match &child {
+        Ok(status) if status.success() && !verified => 1,
         Ok(status) => status.code().unwrap_or_else(|| {
             #[cfg(unix)]
             {
@@ -245,7 +416,9 @@ fn run(
         serde_json::to_vec(&Outcome { exit, elapsed_ms })?,
     )?;
     fs::remove_file(plugin)?;
+    fs::remove_file(hub)?;
     fs::remove_file(panel)?;
+    fs::remove_file(models)?;
     child.map_err(|e| format!("could not start omp: {e}"))?;
     if events.metadata()?.len() == 0 {
         eprintln!("onp: no extension events recorded. Check OMP extension loading.");
@@ -292,6 +465,9 @@ fn cli() -> Result<u8> {
     });
     if at_revision.is_some() && !matches!(command, Cli::Project(_)) {
         return Err("--at-revision requires a project command".into());
+    }
+    if !matches!(command, Cli::Run { .. }) {
+        require_host()?;
     }
     if let Cli::Skill { topic } = command {
         skills::show(topic.as_deref())?;
@@ -345,7 +521,15 @@ fn cli() -> Result<u8> {
             serde_json::to_writer_pretty(std::io::stdout().lock(), &report::load(&locate(&id)?)?)?;
             println!();
         }
-        Cli::Report { id } => report::load(&locate(&id)?)?.print(&id.0),
+        Cli::Report { id: Some(id) } => report::load(&locate(&id)?)?.print(&id.0),
+        Cli::Report { id: None } => {
+            if workspace.is_some() {
+                return Err("project reports require the project workspace".into());
+            }
+            selection::manager()?;
+            let path = report::save_project(project::Store::open()?, &root)?;
+            println!("{}", path.display());
+        }
     }
     Ok(0)
 }

@@ -24,8 +24,22 @@ pub enum View {
 
 #[derive(Subcommand)]
 pub enum ProjectCommand {
-    /// Initialize in this directory. No Git changes or model calls.
-    Init { goal: String },
+    #[command(hide = true)]
+    Init {
+        goal: String,
+        #[arg(long)]
+        map: Option<std::path::PathBuf>,
+    },
+    #[command(flatten)]
+    Organization(crate::organization::Command),
+    /// Apply a scoped JSON graph change (- reads stdin). Requires --at-revision.
+    Map { file: std::path::PathBuf },
+    /// Sample workspace names and Git HEAD without initializing or loading a project.
+    Overview {
+        /// Maximum examples per group (1–10).
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
     /// Show delivery, budget, ready work and blockers.
     Status,
     /// Compact control panel snapshot. Returns just the revision when unchanged.
@@ -39,6 +53,19 @@ pub enum ProjectCommand {
         domain: Option<String>,
         #[arg(long, default_value_t = 5)]
         limit: usize,
+    },
+    /// Persist a finding or challenge an experience version supplied to this attempt.
+    Finding(crate::knowledge::Finding),
+    #[command(hide = true)]
+    Compacted { event: String },
+    /// Retain the current advice after investigating its counterexamples.
+    Uphold {
+        id: String,
+        version: usize,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        evidence: String,
     },
     /// Record evidence or a blocker from inside the assigned worktree.
     Handoff {
@@ -109,6 +136,9 @@ pub enum ProjectCommand {
     Experience {
         id: String,
         text: String,
+        /// Expected previous version. Required when resolving a challenge.
+        #[arg(long)]
+        version: Option<usize>,
         #[arg(long)]
         author: String,
         #[arg(long)]
@@ -123,6 +153,8 @@ pub enum ProjectCommand {
     /// Retire current domain experience while keeping its history and reason.
     Retire {
         id: String,
+        #[arg(long)]
+        version: Option<usize>,
         #[arg(long)]
         by: String,
         #[arg(long)]
@@ -189,6 +221,8 @@ pub enum ProjectCommand {
     /// Report unsynced references, active work and current recovery options.
     Recover,
     #[command(flatten)]
+    Selection(crate::selection::Command),
+    #[command(flatten)]
     Execution(workflow::Execution),
 }
 
@@ -229,6 +263,7 @@ impl Task {
         } else {
             match self.progress {
                 Progress::Pending => "dispatch",
+                Progress::Review if self.needs_lead_review() => "lead_review",
                 Progress::Review => "accept",
                 Progress::Accepted => "merge",
                 Progress::Integrated => "integrated",
@@ -238,11 +273,79 @@ impl Task {
     }
 }
 
+// Both views visit tasks in critical-path order. Resolve ties in that order,
+// before the brief truncates each group. This is a discussion cue, never a grant.
+#[derive(Default)]
+struct Focus<'a> {
+    task: Option<(&'a str, &'static str)>,
+}
+
+impl<'a> Focus<'a> {
+    fn consider(&mut self, id: &'a str, next: &'static str) {
+        let rank = |action: &str| match action {
+            "recover" | "inspect_handoff" => 0,
+            "lead_review" | "accept" | "merge" | "recheck" | "reopen" => 1,
+            "dispatch" => 2,
+            "paused" | "await_user" => 3,
+            "monitor" => 4,
+            _ => 5,
+        };
+        if next != "integrated" && self.task.is_none_or(|(_, old)| rank(next) < rank(old)) {
+            self.task = Some((id, next));
+        }
+    }
+
+    fn describe(&self, p: &Project, now: u64) -> Value {
+        if let Some(c) = &p.consultation {
+            let next = if now.saturating_sub(c.started) >= c.reserved_ms {
+                "recover_role"
+            } else {
+                "consultation"
+            };
+            return json!({"next":next,"role":c.role,"id":c.id,"label":c.label});
+        }
+        if !matches!(self.task, Some((_, "recover" | "inspect_handoff")))
+            && let Some((id, versions)) = p
+                .decisions
+                .iter()
+                .find(|(_, v)| v.last().unwrap().approved_by.is_none())
+        {
+            let d = versions.last().unwrap();
+            return json!({"next":"decision","id":id,"version":versions.len(),"text":d.text,"reason":d.reason});
+        }
+        if let Some((id, next)) = self.task {
+            let t = &p.tasks[id];
+            let mut cue = json!({"next":next,"task":id,"goal":t.goal});
+            if next == "wait" && p.integration.is_none() && t.progress == Progress::Pending {
+                cue["next"] = json!("baseline");
+            }
+            if let Some(a) = t.active() {
+                cue["attempt"] = json!(a.id);
+            }
+            return cue;
+        }
+        let next = if p.nodes.is_empty() {
+            "map"
+        } else if p.tasks.is_empty() {
+            "plan"
+        } else if p.stable.is_some() && p.stable == p.integration {
+            "stable"
+        } else {
+            "release"
+        };
+        json!({"next":next})
+    }
+}
+
 impl Project {
     pub fn budget(&self) -> (u64, u64, usize) {
         let mut used = self.consultation_ms;
         let mut reserved = self.consultation.as_ref().map_or(0, |c| c.reserved_ms);
         let mut running = usize::from(self.consultation.is_some());
+        for consultation in &self.parallel_consultations {
+            reserved = reserved.saturating_add(consultation.reserved_ms);
+            running += 1;
+        }
         for a in self.tasks.values().flat_map(|t| &t.attempts) {
             if let Some(elapsed) = a.settled_ms {
                 used = used.saturating_add(elapsed);
@@ -284,6 +387,7 @@ impl Project {
             }
         }
         if task.progress == Progress::Pending {
+            reasons.extend(self.division_issues(id));
             if self.integration.is_none() {
                 reasons.push("missing Git baseline".into());
             }
@@ -329,6 +433,10 @@ impl Project {
         let t = &self.tasks[id];
         let next = t.next_action(blockers.len(), now);
         let mut action = json!({"owner": t.owner, "next":next});
+        if let Some(lead) = self.task_lead(t) {
+            action["lead"] = json!(lead.name);
+            action["direct"] = json!(t.direct);
+        }
         if !t.claimed
             && let Some(a) = t.active()
         {
@@ -355,6 +463,7 @@ impl Project {
         let mut waiting = Vec::new();
         let mut review = Vec::new();
         let mut done = 0;
+        let mut focus = Focus::default();
         let mut scoped: Vec<_> = self
             .tasks
             .iter()
@@ -378,6 +487,7 @@ impl Project {
                     }
                 }
             };
+            focus.consider(id, t.next_action(blockers.len(), now));
             if group.len() < limit {
                 let mut action = self.task_action(id, &blockers, now);
                 if t.progress == Progress::Pending {
@@ -418,6 +528,8 @@ impl Project {
             "revision": self.revision,
             "goal": self.goals.last(),
             "domain": domain,
+            "team": self.team_slice(domain, limit, limit.min(2)),
+            "focus": (domain.is_none() && limit > 0).then(|| focus.describe(self, now)),
             "ready": group(ready),
             "running": group(active),
             "waiting": group(waiting),
@@ -446,6 +558,8 @@ impl Project {
             "goal": self.goals.last(),
             "revision": self.revision,
             "goal_version": self.goals.len(),
+            "team": self.team(),
+            "schema": self.schema,
             "nodes": self.nodes.len(),
             "files": self.index.files.len(),
             "contracts": self.contracts.len(),
@@ -459,6 +573,7 @@ impl Project {
             "reserved_ms": reserved,
             "concurrency": self.concurrency,
             "consultation": self.consultation,
+            "parallel_consultations": self.parallel_consultations,
             "consultation_ms": self.consultation_ms,
             "running": running,
             "issues": self.issues(),
@@ -486,6 +601,7 @@ impl Project {
         );
 
         let mut running = BTreeMap::new();
+        let mut focus = Focus::default();
         for row in state["tasks"].as_array_mut().unwrap() {
             let (id, t) = self
                 .tasks
@@ -496,11 +612,15 @@ impl Project {
             row["acceptance"] = json!(t.acceptance);
             row["needs"] = json!(t.needs);
             row["seconds"] = json!(t.seconds);
-            row["next"] = json!(t.next_action(row["blockers"].as_array().unwrap().len(), now));
+            let next = t.next_action(row["blockers"].as_array().unwrap().len(), now);
+            focus.consider(id, next);
+            row["next"] = json!(next);
             row["claimed"] = json!(t.claimed);
             row["paused"] = json!(t.paused);
             row["stale"] = json!(t.stale);
             row["worker"] = json!(active.map(|a| &a.worker));
+            row["lead"] = json!(self.task_lead(t).map(|a| &a.name));
+            row["direct"] = json!(t.direct);
             row["deadline_ms"] = json!(active.map(|a| a.started.saturating_add(a.reserved_ms)));
             row["handoff"] = active
                 .and_then(|a| a.handoffs.last())
@@ -530,6 +650,7 @@ impl Project {
                 row["job"] = detail["job"].clone();
             }
         }
+        state["focus"] = focus.describe(self, now);
         Ok(state)
     }
 
@@ -616,7 +737,7 @@ impl Project {
                     .filter(|(id, _)| included(id))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 print(
-                    &json!({"goal":self.goals.last(),"nodes":nodes,"contracts":contracts,"flows":flows,"decisions":self.decisions_for(&nodes.keys().copied().cloned().collect()),"tasks":tasks,"files":files,"markers":markers}),
+                    &json!({"revision":self.revision,"goal":self.goals.last(),"team":self.team_report(domain.as_deref(),None),"nodes":nodes,"contracts":contracts,"flows":flows,"decisions":self.decisions_for(&nodes.keys().copied().cloned().collect()),"tasks":tasks,"files":files,"markers":markers}),
                 )?
             }
             View::Components => {
@@ -815,9 +936,27 @@ pub fn execute_worker(
             "remaining_ms":a.reserved_ms.saturating_sub(now_ms()?.saturating_sub(a.started)),
             "checkpoint":a.checkpoint,"handoff":a.handoffs.last()
         })),
-        Updates { since, limit } => compact(&store.state.updates(attempt, since, limit)?),
+        Updates { since, limit } => {
+            let mut page = store.state.updates(attempt, since, limit)?;
+            let now = now_ms()?;
+            if workflow::budget_warning(a, now) {
+                page["remaining_ms"] = json!(a.reserved_ms.saturating_sub(now.saturating_sub(a.started)));
+            }
+            compact(&page)
+        },
         Context(options) if options.id.as_ref().is_none_or(|task|task==id) && matches!(options.role, Role::Worker) => {
-            compact(&store.state.context(id, Role::Worker, options.limits(a.context_limits).as_ref())?)
+            let limits = options.limits(a.context_limits);
+            let task = id.clone();
+            crate::knowledge::restore(store, task, limits, None)
+        }
+        Compacted { event } => {
+            let limits = a.context_limits;
+            let task = id.clone();
+            crate::knowledge::restore(store, task, Some(limits), Some(event))
+        }
+        Finding(finding) => {
+            let task = id.clone();
+            crate::knowledge::record(store, task, finding)
         }
         Handoff { text, blocked } => {
             if text.trim().is_empty() {
@@ -839,7 +978,7 @@ pub fn execute_worker(
             let action = workflow::Execution::Checkpoint { id: Some(id.clone()), attempt: Some(attempt.into()) };
             workflow::execute(store, action)
         }
-        _ => Err("assigned worktree permits only brief, context, updates, handoff and matching checkpoint commands".into()),
+        _ => Err("assigned worktree permits only brief, context, updates, finding, handoff and matching checkpoint commands".into()),
     }
 }
 
@@ -848,8 +987,36 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
     if at_revision.is_some() && matches!(command, Init { .. } | Batch { .. }) {
         return Err("--at-revision cannot be used with init or batch".into());
     }
-    if let Init { goal } = command {
-        return print(&Store::init(goal)?.state.status()?);
+    if let Overview { limit } = command {
+        if at_revision.is_some() {
+            return Err("overview samples the workspace, not a project revision".into());
+        }
+        if !(1..=10).contains(&limit) {
+            return Err("overview requires --limit between 1 and 10".into());
+        }
+        let cwd = std::env::current_dir()?;
+        let root = crate::project::find_root(&cwd)?;
+        let workspace = root.as_deref().unwrap_or(&cwd);
+        let mut result = source::overview(workspace, limit)?;
+        result["initialized"] = json!(root.is_some());
+        result["head"] = json!(delivery::head(workspace)?);
+        return compact(&result);
+    }
+    if let Init { goal, map } = command {
+        crate::organization::director()?;
+        let graph = map.as_deref().map(crate::mapping::initial).transpose()?;
+        let store = Store::init(goal, graph)?;
+        return if map.is_some() {
+            compact(&store.state.brief(None, 2)?)
+        } else {
+            print(&store.state.status()?)
+        };
+    }
+    if let Map { file } = command {
+        return crate::mapping::apply(&file, at_revision.ok_or("map requires --at-revision REV")?);
+    }
+    if let Organization(action) = command {
+        return crate::organization::execute(action, at_revision);
     }
     if let Batch { file } = command {
         return schedule::batch(&file);
@@ -861,8 +1028,13 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
     {
         return Err(format!("project changed since revision {expected} (current revision {}). Refresh and try again", p.revision).into());
     }
+    if matches!(command, Experience { .. } | Retire { .. } | Uphold { .. }) {
+        crate::selection::manager().map_err(|_| "experience review requires a Lead or Director")?;
+    }
     let (event, detail) = match command {
-        Init { .. } | Batch { .. } => unreachable!(),
+        Init { .. } | Batch { .. } | Organization(_) | Map { .. } | Overview { .. } => {
+            unreachable!()
+        }
         Plan { domain, parallel } => {
             return compact(&json!(p.plan(
                 domain.as_deref(),
@@ -905,6 +1077,7 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
         Status => return print(&p.status()?),
         Panel { since } => return compact(&p.panel(since)?),
         Brief { domain, limit } => return compact(&p.brief(domain.as_deref(), limit)?),
+        Finding(_) | Compacted { .. } => return Err("requires an active ONP worktree".into()),
         Handoff { .. } => return Err("run onp handoff in an active ONP worktree".into()),
         Ready => return print(&Value::Array(p.queue(true)?)),
         Find { query } => return print(&p.find(&query)),
@@ -940,7 +1113,9 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
         History { id } => {
             return if let Some(id) = id {
                 print(
-                    &json!({"contract":p.contracts.get(&id),"task":p.tasks.get(&id),"decision":p.decisions.get(&id),"experience":p.experiences.get(&id),"flow":p.flows.get(&id)}),
+                    &json!({"contract":p.contracts.get(&id),"task":p.tasks.get(&id),"decision":p.decisions.get(&id),"experience":p.experiences.get(&id),"flow":p.flows.get(&id),"appointments":p.appointments.get(&id),
+                        "findings":p.experiences.contains_key(&id).then(|| p.experience_findings(&id)),
+                        "reviews":p.log.iter().filter(|e| e["action"] == "uphold" && e["detail"]["id"] == id).collect::<Vec<_>>() }),
                 )
             } else {
                 print(&json!({"goals":p.goals,"events":p.log,"releases":p.releases}))
@@ -998,16 +1173,42 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
             if let Some(old) = p.flows.insert(id.clone(), messages) {
                 nodes.extend(old.into_iter().flat_map(|m| [m.from, m.to]));
             }
-            let (_, affected) = p.impact(nodes, &Ids::new(), Ids::new());
+            let (nodes, affected) = p.impact(nodes, &Ids::new(), Ids::new());
             p.invalidate(&affected, "business flow revised");
             (
                 "flow",
-                json!({"id":id,"steps":p.flows[&id],"affected":affected}),
+                json!({"id":id,"steps":p.flows[&id],"nodes":nodes,"affected":affected}),
+            )
+        }
+        Uphold {
+            id,
+            version,
+            by,
+            evidence,
+        } => {
+            if by.trim().is_empty() || evidence.trim().is_empty() {
+                return Err("review requires a reviewer and evidence".into());
+            }
+            let e = p
+                .experiences
+                .get(&id)
+                .filter(|v| v.len() == version)
+                .and_then(|v| v.last())
+                .ok_or("unknown or superseded experience version")?;
+            if e.retired.is_some() || e.challenges.is_empty() || p.contracts_changed(e) {
+                return Err("requires challenged current advice with unchanged contracts".into());
+            }
+            let e = p.experiences.get_mut(&id).unwrap().last_mut().unwrap();
+            let resolved = std::mem::take(&mut e.challenges);
+            (
+                "uphold",
+                json!({"id":id,"version":version,"by":by,"evidence":evidence,"resolved":resolved}),
             )
         }
         Experience {
             id,
             text,
+            version: expected,
             author,
             evidence,
             condition,
@@ -1022,7 +1223,9 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
             let goal_version = p.goals.len();
             let at = now_ms()?;
             let versions = p.experiences.entry(id.clone()).or_default();
+            crate::knowledge::check_version(versions, expected)?;
             versions.push(crate::project::Experience {
+                challenges: Vec::new(),
                 text,
                 condition,
                 reconsider,
@@ -1037,11 +1240,17 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
             let version = versions.len();
             ("experience", json!({"id":id,"version":version}))
         }
-        Retire { id, by, reason } => {
+        Retire {
+            id,
+            version: expected,
+            by,
+            reason,
+        } => {
             let versions = p
                 .experiences
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown experience {id}"))?;
+            crate::knowledge::check_version(versions, expected)?;
             let version = versions.len();
             let current = versions.last_mut().unwrap();
             if current.retired.is_some() {
@@ -1080,11 +1289,11 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
                 at: now_ms()?,
             });
             let version = versions.len();
-            let (_, affected) = p.impact(changed, &Ids::new(), Ids::new());
+            let (nodes, affected) = p.impact(changed, &Ids::new(), Ids::new());
             p.invalidate(&affected, "decision revised");
             (
                 "decide",
-                json!({"id":id,"version":version,"affected":affected}),
+                json!({"id":id,"version":version,"nodes":nodes,"affected":affected}),
             )
         }
         Seen { id, version } => {
@@ -1116,10 +1325,10 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
             }
             d.approved_by = Some(by.clone());
             let nodes = d.nodes.clone();
-            let (_, affected) = p.impact(nodes, &Ids::new(), Ids::new());
+            let (nodes, affected) = p.impact(nodes, &Ids::new(), Ids::new());
             (
                 "approve",
-                json!({"id":id,"version":version,"by":by,"affected":affected}),
+                json!({"id":id,"version":version,"nodes":nodes,"by":by,"affected":affected}),
             )
         }
         Impact { target } => {
@@ -1172,10 +1381,13 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
                 })
                 .collect();
             return print(
-                &json!({"nodes":nodes,"tasks":tasks,"paths":paths,"experiences":experiences,"inferred":{"files":imports,"nodes":possible_nodes.difference(&nodes).collect::<Vec<_>>(),"tasks":possible_tasks.difference(&tasks).collect::<Vec<_>>()}}),
+                &json!({"nodes":nodes,"tasks":tasks,"paths":paths,"experiences":experiences,"contacts":p.contacts(&nodes,&tasks),"inferred":{"files":imports,"nodes":possible_nodes.difference(&nodes).collect::<Vec<_>>(),"tasks":possible_tasks.difference(&tasks).collect::<Vec<_>>()}}),
             );
         }
         Goal { text } => {
+            if p.goals.last() == Some(&text) {
+                return compact(&json!({"version":p.goals.len(),"affected":[]}));
+            }
             let affected = p.tasks.keys().cloned().collect();
             p.invalidate(&affected, "goal revised");
             p.goals.push(text);
@@ -1189,27 +1401,37 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
             files,
             uses,
         } => {
+            p.check_domain_change(&id, &domain)?;
             let marked = p.nodes.get(&id).is_some_and(|n| n.marked);
-            p.nodes.insert(
-                id.clone(),
-                crate::project::Node {
-                    domain,
-                    description,
-                    kind,
-                    files: files.into_iter().collect(),
-                    uses: uses.into_iter().collect(),
-                    marked,
-                },
-            );
-            let (_, affected) = p.impact(Ids::from([id.clone()]), &Ids::new(), Ids::new());
+            let node = crate::project::Node {
+                domain,
+                description,
+                kind,
+                files: files.into_iter().collect(),
+                uses: uses.into_iter().collect(),
+                marked,
+            };
+            if p.nodes.get(&id) == Some(&node) {
+                return compact(&json!({"id":id,"unchanged":true,"affected":[]}));
+            }
+            let previous = p.nodes.insert(id.clone(), node);
+            let (nodes, affected) = p.impact(Ids::from([id.clone()]), &Ids::new(), Ids::new());
             p.invalidate(&affected, "architecture revised");
-            ("node", json!({"id":id,"affected":affected}))
+            (
+                "node",
+                json!({"id":id,"nodes":nodes,"previous":previous,"affected":affected}),
+            )
         }
         Contract { id, text, nodes } => {
             let nodes: Ids = nodes.into_iter().collect();
             let revisions = p.contracts.entry(id.clone()).or_default();
             let mut changed = nodes.clone();
             if let Some(last) = revisions.last() {
+                if last.nodes == nodes && last.text == text {
+                    return compact(
+                        &json!({"id":id,"version":revisions.len(),"unchanged":true,"affected":[]}),
+                    );
+                }
                 changed.extend(last.nodes.iter().cloned());
             }
             revisions.push(Revision {
@@ -1218,11 +1440,11 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
                 at: now_ms()?,
             });
             let version = revisions.len();
-            let (_, affected) = p.impact(changed, &Ids::new(), Ids::new());
+            let (changed, affected) = p.impact(changed, &Ids::new(), Ids::new());
             p.invalidate(&affected, "contract revised");
             (
                 "contract",
-                json!({"id":id,"version":version,"affected":affected}),
+                json!({"id":id,"version":version,"nodes":changed,"affected":affected}),
             )
         }
         Task(input) => ("task", json!({"task":input.insert(p)?})),
@@ -1233,8 +1455,15 @@ pub fn execute(command: ProjectCommand, at_revision: Option<u64>) -> Result<()> 
             p.invalidate(&affected, "dependencies revised");
             ("depends", json!({"task":id,"affected":affected}))
         }
+        Selection(action) => return crate::selection::execute(store, action),
         Execution(action) => return workflow::execute(store, action),
     };
-    store.commit(event, detail.clone())?;
+    if matches!(event, "experience" | "retire" | "uphold") {
+        let mut entry = detail.clone();
+        p.advice_update(detail["id"].as_str().unwrap(), &mut entry);
+        store.commit(event, entry)?;
+    } else {
+        store.commit(event, detail.clone())?;
+    }
     print(&detail)
 }

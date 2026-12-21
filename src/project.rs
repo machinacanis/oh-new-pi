@@ -23,7 +23,7 @@ pub enum Kind {
     Unknown,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Node {
     pub domain: String,
     pub description: String,
@@ -68,6 +68,8 @@ pub struct Experience {
     pub nodes: Ids,
     pub contracts: BTreeMap<String, usize>,
     pub goal_version: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenges: Vec<u64>,
     pub retired: Option<Retirement>,
     pub at: u64,
 }
@@ -89,10 +91,35 @@ pub enum Progress {
     Integrated,
 }
 
+// Operation IDs are role-start revisions, not the names of native Hub jobs.
+#[derive(Serialize, Deserialize)]
+pub struct LeadLink {
+    pub domain: String,
+    pub since: u64,
+    pub dispatch: Option<u64>,
+    pub handback: Option<u64>,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Attempt {
     pub id: String,
     pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responsible: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<LeadLink>,
+    #[serde(default)]
+    pub direct: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::selection::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::selection::Execution>,
     pub base: String,
     pub started: u64,
     pub reserved_ms: u64,
@@ -100,6 +127,12 @@ pub struct Attempt {
     #[serde(default)]
     pub context_limits: crate::context::Limits,
     pub checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advice: crate::knowledge::Exposure,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<crate::knowledge::Record>,
+    #[serde(default)]
+    pub compactions: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<Handoff>,
     pub contracts: BTreeMap<String, usize>,
@@ -116,6 +149,10 @@ pub struct Handoff {
 #[derive(Serialize, Deserialize)]
 pub struct Task {
     pub owner: String,
+    #[serde(default)]
+    pub direct: bool,
+    #[serde(default)]
+    pub exclusions: String,
     pub goal: String,
     pub acceptance: String,
     pub nodes: Ids,
@@ -134,6 +171,14 @@ impl Task {
     pub fn active(&self) -> Option<&Attempt> {
         self.attempts.last().filter(|a| a.settled_ms.is_none())
     }
+    pub fn needs_lead_review(&self) -> bool {
+        self.progress == Progress::Review
+            && self
+                .attempts
+                .last()
+                .and_then(|a| a.lead.as_ref())
+                .is_some_and(|l| l.outcome.as_deref() != Some("ready"))
+    }
     pub fn done(&self) -> bool {
         self.progress == Progress::Integrated && self.stale.is_none()
     }
@@ -144,6 +189,10 @@ pub struct Consultation {
     pub id: String,
     pub role: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
     pub commit: String,
     pub started: u64,
     pub reserved_ms: u64,
@@ -161,6 +210,14 @@ pub struct Project {
     #[serde(default)]
     pub experiences: BTreeMap<String, Vec<Experience>>,
     pub tasks: BTreeMap<String, Task>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub appointments: BTreeMap<String, Vec<crate::organization::Appointment>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acknowledged: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_choices: BTreeMap<String, crate::selection::Choice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_notes: Vec<crate::selection::Note>,
     pub integration: Option<String>,
     pub stable: Option<String>,
     pub releases: Vec<Value>,
@@ -168,6 +225,8 @@ pub struct Project {
     pub budget_ms: Option<u64>,
     #[serde(default)]
     pub consultation: Option<Consultation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parallel_consultations: Vec<Consultation>,
     #[serde(default)]
     pub consultation_ms: u64,
     pub concurrency: usize,
@@ -209,16 +268,20 @@ pub fn workspace() -> Result<Option<(PathBuf, String)>> {
 }
 
 pub fn root() -> Result<PathBuf> {
-    let cwd = env::current_dir()?;
+    find_root(&env::current_dir()?)?
+        .ok_or_else(|| "no ONP project here. Describe your project goal to the Director".into())
+}
+
+pub fn find_root(cwd: &Path) -> Result<Option<PathBuf>> {
     for ancestor in cwd.ancestors() {
         if ancestor.join(STATE).try_exists()? {
-            return Ok(ancestor.to_path_buf());
+            return Ok(Some(ancestor.to_path_buf()));
         }
         if ancestor.join(".git").try_exists()? {
             break;
         }
     }
-    Err("no ONP project here. Run onp init at the project root".into())
+    Ok(None)
 }
 
 pub struct Store {
@@ -239,18 +302,13 @@ impl Store {
         Ok(lock)
     }
 
-    pub fn init(goal: String) -> Result<Self> {
+    pub fn init(goal: String, graph: Option<crate::mapping::Delta>) -> Result<Self> {
         let root = env::current_dir()?;
-        let lock = Self::lock(&root)?;
-        if root.join(STATE).try_exists()? {
-            return Err("project already initialized".into());
-        }
-        let ignore = root.join(".omp/onp/.gitignore");
-        if !ignore.try_exists()? {
-            fs::write(ignore, "/.runtime/\n")?;
+        if find_root(&root)?.is_some() {
+            return Err("project already initialized. Continue with the current brief".into());
         }
         let mut state = Project {
-            schema: 1,
+            schema: 2,
             revision: 0,
             goals: vec![goal],
             nodes: BTreeMap::new(),
@@ -259,27 +317,49 @@ impl Store {
             decisions: BTreeMap::new(),
             experiences: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            appointments: BTreeMap::new(),
+            acknowledged: BTreeMap::new(),
+            model_choices: BTreeMap::new(),
+            model_notes: Vec::new(),
             integration: delivery::head(&root)?,
             stable: None,
             releases: vec![],
             log: vec![],
             budget_ms: None,
             consultation: None,
+            parallel_consultations: Vec::new(),
             consultation_ms: 0,
             concurrency: 1,
             index: Index::default(),
             integrated_index: None,
         };
+        state.refresh(source::scan(&root)?);
+        let detail = match graph {
+            Some(delta) => crate::mapping::stage(&mut state, delta)?.unwrap_or_else(|| json!({})),
+            None => json!({}),
+        };
+        // Reject invalid plans before creating project files or pinning a Git baseline.
+        state.validate()?;
+        let lock = Self::lock(&root)?;
+        if find_root(&root)?.is_some() {
+            return Err("project already initialized. Continue with the current brief".into());
+        }
+        let ignore = root.join(".omp/onp/.gitignore");
+        if !ignore.try_exists()? {
+            fs::write(ignore, "/.runtime/\n")?;
+        }
         if let Some(sha) = &state.integration {
             delivery::pin(&root, &format!("baseline-{}-{sha}", now_ms()?), sha)?;
         }
-        state.refresh(source::scan(&root)?);
         let mut store = Self {
             root,
             state,
             _lock: lock,
         };
-        store.commit("init", json!({}))?;
+        store.commit_validated("init", [detail])?;
+        if let Err(error) = crate::report::created(&store) {
+            eprintln!("onp: initial session telemetry not linked: {error}");
+        }
         Ok(store)
     }
 
@@ -291,7 +371,7 @@ impl Store {
         let lock = Self::lock(&root)?;
         let state: Project =
             serde_json::from_reader(std::io::BufReader::new(File::open(root.join(STATE))?))?;
-        if state.schema != 1 {
+        if !matches!(state.schema, 1 | 2) {
             return Err(format!("unsupported project schema {}", state.schema).into());
         }
         state.validate()?;
@@ -300,6 +380,10 @@ impl Store {
             state,
             _lock: lock,
         })
+    }
+
+    pub fn into_state(self) -> Project {
+        self.state
     }
 
     pub fn commit(&mut self, action: &str, detail: Value) -> Result<()> {
@@ -312,8 +396,30 @@ impl Store {
         details: impl IntoIterator<Item = Value>,
     ) -> Result<()> {
         self.state.validate()?;
+        self.commit_validated(action, details)
+    }
+
+    fn commit_validated(
+        &mut self,
+        action: &str,
+        details: impl IntoIterator<Item = Value>,
+    ) -> Result<()> {
         let at = now_ms()?;
-        for detail in details {
+        if self.state.schema == 1 {
+            let path = self.root.join(STATE);
+            let backup = self.root.join(format!(
+                ".omp/onp/.runtime/schema-1-r{}.json",
+                self.state.revision
+            ));
+            if !backup.try_exists()? {
+                fs::hard_link(&path, &backup)?;
+            } else if fs::read(&path)? != fs::read(&backup)? {
+                return Err("schema migration backup conflicts with project state".into());
+            }
+            self.state.schema = 2;
+        }
+        for mut detail in details {
+            self.state.route_change(action, &mut detail);
             self.state.revision += 1;
             self.state.log.push(
                 json!({"revision":self.state.revision,"at":at,"action":action,"detail":detail}),
@@ -431,6 +537,26 @@ impl Project {
             {
                 return Err(format!("{id}: inconsistent attempt").into());
             }
+            for a in &t.attempts {
+                for (name, seen) in &a.advice {
+                    if !self.experiences.get(name).is_some_and(|v| {
+                        !seen.is_empty()
+                            && !seen.contains(&0)
+                            && seen.last().is_some_and(|n| *n <= v.len())
+                    }) {
+                        return Err(format!("{id}: invalid advice history for {name}").into());
+                    }
+                }
+                for record in &a.findings {
+                    let f = &record.finding;
+                    match (&f.experience, f.version) {
+                        (None, None) => {}
+                        (Some(name), Some(v))
+                            if a.advice.get(name).is_some_and(|seen| seen.contains(&v)) => {}
+                        _ => return Err(format!("{id}: finding refers to unseen advice").into()),
+                    }
+                }
+            }
             require_ids(&t.needs, &self.tasks, "task")?;
             if t.nodes.is_empty()
                 || t.scope.is_empty()
@@ -444,6 +570,7 @@ impl Project {
                 return Err(format!("{id} needs a goal, owner, acceptance, nodes, safe paths and a positive estimate").into());
             }
         }
+        self.validate_team()?;
         self.priorities()?;
         Ok(())
     }
@@ -616,7 +743,7 @@ impl Project {
             .ok_or_else(|| format!("unknown task {id}").into())
     }
 
-    fn experience_review(&self, e: &Experience) -> bool {
+    pub(crate) fn contracts_changed(&self, e: &Experience) -> bool {
         let nodes = self.context_nodes(&e.nodes);
         self.matching_contracts(&nodes)
             .ne(e.contracts.iter().map(|(id, &version)| (id, version)))
@@ -625,7 +752,7 @@ impl Project {
     pub fn experience_status(&self, e: &Experience) -> &'static str {
         if e.retired.is_some() {
             "retired"
-        } else if self.experience_review(e) {
+        } else if !e.challenges.is_empty() || self.contracts_changed(e) {
             "review"
         } else {
             "active"
@@ -639,7 +766,7 @@ impl Project {
                 let e = versions.last()?;
                 let in_domain =
                     domain.is_none_or(|d| e.nodes.iter().any(|n| self.nodes[n].domain == d));
-                (in_domain && e.retired.is_none() && self.experience_review(e)).then_some(id)
+                (in_domain && self.experience_status(e) == "review").then_some(id)
             })
             .take(limit)
             .collect()

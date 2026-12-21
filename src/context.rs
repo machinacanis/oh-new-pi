@@ -18,6 +18,10 @@ pub struct Limits {
     /// Maximum number of applicable, distinct experience records.
     #[arg(long, default_value_t = Limits::default().advice)]
     pub advice: usize,
+    /// Isolate diagnosis from prior findings, handoffs and suggested explanations.
+    #[arg(long)]
+    #[serde(default)]
+    pub independent: bool,
 }
 
 impl Default for Limits {
@@ -25,6 +29,7 @@ impl Default for Limits {
         Self {
             max_bytes: 16384,
             advice: 3,
+            independent: false,
         }
     }
 }
@@ -41,6 +46,9 @@ pub struct Context {
     /// Override the maximum number of distinct experience records for this query.
     #[arg(long)]
     advice: Option<usize>,
+    /// Read objective inputs without prior findings, handoffs or suggested explanations.
+    #[arg(long, conflicts_with = "full")]
+    independent: bool,
     /// Inspect all task material, including prior handoffs and advice, without limits.
     #[arg(long, conflicts_with_all = ["role", "max_bytes", "advice"])]
     pub full: bool,
@@ -48,9 +56,10 @@ pub struct Context {
 
 impl Context {
     pub fn limits(&self, defaults: Limits) -> Option<Limits> {
-        (!self.full).then_some(Limits {
+        (!self.full || defaults.independent).then_some(Limits {
             max_bytes: self.max_bytes.unwrap_or(defaults.max_bytes),
             advice: self.advice.unwrap_or(defaults.advice),
+            independent: defaults.independent || self.independent,
         })
     }
 }
@@ -74,7 +83,17 @@ impl Project {
             "integration": self.integration, "candidate": task.candidate,
         });
         // Construct this projection before touching notes, prior attempts or inferred causes.
-        if matches!(role, Role::Reviewer) {
+        let independent = matches!(role, Role::Reviewer) || limits.is_some_and(|l| l.independent);
+        if self.task_lead(task).is_some() || task.direct || !task.exclusions.is_empty() {
+            self.add_division(&mut card, id, &nodes, role, independent);
+        }
+        if independent {
+            if !matches!(role, Role::Reviewer) {
+                card["independent"] = json!(true);
+                if let Some(a) = task.active() {
+                    card["attempt"] = json!({"id":a.id,"base":a.base,"deadline_ms":a.started.saturating_add(a.reserved_ms)});
+                }
+            }
             card["decisions"] = Value::Array(
                 self.decisions
                     .iter()
@@ -162,6 +181,26 @@ impl Project {
         if task.stale.is_some() || limits.is_none() {
             card["stale"] = json!(task.stale);
         }
+        if let Some(link) = task.active().and_then(|a| a.lead.as_ref())
+            && let Some(guidance) = &link.guidance
+        {
+            card["lead_guidance"] = json!(guidance);
+        }
+        if let Some(a) = task.attempts.iter().rev().find(|a| a.settled_ms.is_some())
+            && let Some(link) = &a.lead
+            && let Some(summary) = &link.summary
+            && link.outcome.as_deref() != Some("ready")
+            && a.goal_version == self.goals.len()
+            && self
+                .matching_contracts(&nodes)
+                .eq(a.contracts.iter().map(|(id, &v)| (id, v)))
+            && self.task_domain(task) == Some(&link.domain)
+            && self
+                .task_lead(task)
+                .is_some_and(|lead| lead.since == link.since)
+        {
+            card["previous_lead_advice"] = json!({"attempt":a.id,"summary":summary});
+        }
         let previous = task
             .attempts
             .iter()
@@ -175,8 +214,19 @@ impl Project {
             card["previous_handoff"] = Value::Null;
         }
         if limits.is_none() {
-            card["return_to"] = json!(task.owner);
+            if card.get("return_to").is_none() {
+                card["return_to"] = json!(task.owner);
+            }
             card["attempt"] = json!(task.active());
+        }
+        let finding_count = task
+            .attempts
+            .iter()
+            .map(|a| a.findings.len())
+            .sum::<usize>();
+        if finding_count > 0 {
+            card["finding_count"] = json!(finding_count);
+            card["findings"] = json!([]);
         }
         let mut remaining = remaining_bytes(&card, limits)?;
         if let Some((a, h)) = previous
@@ -191,6 +241,46 @@ impl Project {
             if cost <= remaining {
                 card["previous_handoff"] = item;
                 remaining -= cost;
+            }
+        }
+        if let Some(items) = card.get_mut("findings").and_then(Value::as_array_mut) {
+            for a in task
+                .attempts
+                .iter()
+                .rev()
+                .filter(|a| !a.findings.is_empty())
+            {
+                let outdated = a.goal_version != self.goals.len()
+                    || self
+                        .matching_contracts(&nodes)
+                        .ne(a.contracts.iter().map(|(id, &v)| (id, v)));
+                for record in a.findings.iter().rev() {
+                    let f = &record.finding;
+                    if f.text.len() + f.evidence.len() > remaining {
+                        continue;
+                    }
+                    let mut item = json!(record);
+                    item["attempt"] = json!(a.id);
+                    item["goal_version"] = json!(a.goal_version);
+                    if outdated {
+                        item["outdated"] = json!(true);
+                    }
+                    if let Some(id) = &f.experience {
+                        let versions = &self.experiences[id];
+                        item["current_version"] = json!(versions.len());
+                        item["current_status"] =
+                            json!(self.experience_status(versions.last().unwrap()));
+                    }
+                    let cost = if limits.is_some() {
+                        json_bytes(&item)? + usize::from(!items.is_empty())
+                    } else {
+                        0
+                    };
+                    if cost <= remaining {
+                        items.push(item);
+                        remaining -= cost;
+                    }
+                }
             }
         }
         let items = card["experiences"].as_array_mut().unwrap();
@@ -215,6 +305,127 @@ impl Project {
             }
         }
         Ok(card)
+    }
+
+    fn add_division(&self, card: &mut Value, id: &str, nodes: &Ids, role: Role, independent: bool) {
+        let task = &self.tasks[id];
+        let domain = self.task_domain(task);
+        let lead = domain.and_then(|d| self.lead(d));
+        // Direct attempts also restore through the restricted worker context endpoint.
+        let role = match role {
+            Role::Worker if task.direct => Role::Lead,
+            other => other,
+        };
+        if self.goals.len() > 1 {
+            card["original_goal"] = json!(self.goals.first());
+        }
+        card["direct"] = json!(task.direct);
+        card["exclusions"] = json!(task.exclusions);
+        card["return_to"] = json!(match role {
+            Role::Worker if independent => "Lead",
+            Role::Worker => lead.map_or(task.owner.as_str(), |l| l.name.as_str()),
+            Role::Director => "user",
+            _ => "Director",
+        });
+        let mut division = json!({
+            "role":role.name(), "domain":domain, "assigned_nodes":task.nodes,
+            "director":"Assign Leads and resolve cross-domain conflicts",
+        });
+        if independent {
+            // Even adjacent goals, names and role guidance can reveal prior attribution.
+            card["division"] = division;
+            return;
+        }
+        let boundary = |l: &crate::organization::Appointment| json!({"name":l.name,"remit":l.remit,"exclusions":l.exclusions,"since":l.since});
+        division["lead"] = lead.map_or(Value::Null, boundary);
+        if matches!(role, Role::Lead)
+            && let (Some(d), Some(lead)) = (domain, lead)
+        {
+            if let Some(revision) = self.guide_review(d) {
+                division["guide_review"] = json!(revision);
+            } else {
+                division["guide"] = json!(lead.guide);
+            }
+        }
+        let (linked, mut domains) = self.linked_nodes(nodes);
+        let mut related = serde_json::Map::new();
+        for (other, t) in &self.tasks {
+            if other == id {
+                continue;
+            }
+            let prerequisite = task.needs.contains(other);
+            let consumer = t.needs.contains(id);
+            if !prerequisite
+                && (t.done()
+                    || (!consumer
+                        && !t.nodes.iter().any(|n| linked.contains(n.as_str()))
+                        && !crate::schedule::overlaps(task, t)))
+            {
+                continue;
+            }
+            let peer_domain = self.task_domain(t);
+            domains.extend(peer_domain);
+            let mut row = json!({
+                "domain":peer_domain,"goal":t.goal,"scope":t.scope,"exclusions":t.exclusions,
+                "direct":t.direct,"progress":t.progress,
+            });
+            if peer_domain.is_none_or(|d| d != t.owner) {
+                row["owner"] = json!(t.owner);
+            }
+            if prerequisite {
+                row["relation"] = json!("prerequisite");
+            } else if consumer {
+                row["relation"] = json!("consumer");
+            }
+            if t.claimed {
+                row["executor"] = json!("user");
+            } else if let Some(a) = t.active() {
+                row["executor"] = json!(a.worker);
+                row["attempt"] = json!(a.id);
+            }
+            related.insert(other.clone(), row);
+        }
+        let adjacent = domains
+            .into_iter()
+            .filter(|&d| Some(d) != domain)
+            .map(|d| (d.to_owned(), self.lead(d).map_or(Value::Null, boundary)))
+            .collect();
+        division["adjacent"] = Value::Object(adjacent);
+        division["related"] = Value::Object(related);
+        card["division"] = division;
+    }
+
+    // Start with the task's uses closure and all endpoints of its current contracts.
+    // Walk consumers once so sibling tasks sharing a dependency are found even in cycles.
+    fn linked_nodes<'a>(&'a self, nodes: &'a Ids) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+        let mut linked: BTreeSet<_> = nodes.iter().map(String::as_str).collect();
+        for (id, version) in self.matching_contracts(nodes) {
+            linked.extend(
+                self.contracts[id][version - 1]
+                    .nodes
+                    .iter()
+                    .map(String::as_str),
+            );
+        }
+        let domains = linked
+            .iter()
+            .map(|&id| self.nodes[id].domain.as_str())
+            .collect();
+        let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (id, node) in &self.nodes {
+            for dep in &node.uses {
+                callers.entry(dep).or_default().push(id);
+            }
+        }
+        let mut pending: Vec<_> = linked.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            for &caller in callers.get(id).into_iter().flatten() {
+                if linked.insert(caller) {
+                    pending.push(caller);
+                }
+            }
+        }
+        (linked, domains)
     }
 
     fn advice<'a>(

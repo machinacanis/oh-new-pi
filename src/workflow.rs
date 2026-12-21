@@ -4,15 +4,20 @@ use crate::{
     context::Limits,
     delivery, now_ms,
     project::{Attempt, Ids, Progress, Store, Task},
+    selection::{self, Selection},
+    skills::Role,
     source,
 };
 use clap::Subcommand;
 mod design;
+mod hub;
+mod leads;
+pub(crate) use leads::near_limit as budget_warning;
 mod management;
 use management::consult;
 pub(crate) use management::supervise_consultation;
 mod orchestration;
-use orchestration::{Bridge, Orchestrate};
+use orchestration::Orchestrate;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -53,14 +58,22 @@ pub enum Execution {
         /// Refuse to dispatch if the project changed since planning.
         #[arg(long)]
         if_revision: Option<u64>,
-        #[arg(long, hide = true, requires_all = ["parallel", "if_revision"])]
-        omp_bridge: bool,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
         from_checkpoint: bool,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        management: leads::Management,
+    },
+    /// Ask the appointed Lead to inspect an outstanding Worker result, without rerunning it.
+    LeadReview {
+        id: String,
+        #[arg(long)]
+        if_revision: u64,
+        #[arg(long, default_value_t = 120)]
+        role_seconds: u64,
     },
     /// Ask the Architect, domain leads and Director to build an initial task graph.
     Design {
@@ -72,8 +85,6 @@ pub enum Execution {
         role_seconds: u64,
         #[command(flatten)]
         options: design::Design,
-        #[arg(long, hide = true)]
-        omp_bridge: bool,
     },
     /// Settle a stranded management role after confirming its process has stopped.
     ReturnRole {
@@ -222,19 +233,46 @@ fn worker_marker(root: &Path, attempt: &str) -> PathBuf {
     root.join(".omp/onp/.runtime/workers").join(attempt)
 }
 
+// A marker can survive a supervisor crash. Require an explicit stop confirmation
+// to settle that attempt, and only after the lifetime lock is released.
+fn require_stopped(root: &Path, attempt: &str, confirmed: bool) -> Result<()> {
+    let marker = worker_marker(root, attempt);
+    let file = match fs::File::open(&marker) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    match file.try_lock_shared() {
+        Err(fs::TryLockError::WouldBlock) => {
+            Err("executor is still running. Pause it first".into())
+        }
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        Ok(()) if !confirmed => Err("executor exit unconfirmed. Run onp recover".into()),
+        Ok(()) => Ok(()),
+    }
+}
+
 fn authorized(id: &str, attempt: &str) -> Result<Store> {
-    orchestration::connected()?;
+    hub::connected()?;
     let store = Store::open()?;
     live(store.state.task(id)?, attempt)?;
     Ok(store)
 }
 
-pub fn supervise(command: &mut Command, id: &str, attempt: &str) -> Result<ExitStatus> {
+pub fn supervise(
+    command: &mut Command,
+    id: &str,
+    attempt: &str,
+    events: &Path,
+) -> Result<ExitStatus> {
     // Registration and spawn must not straddle a successful pause or claim.
     let store = authorized(id, attempt)?;
+    crate::report::managed(&store, events, attempt, command);
+    hub::attach(command, events, attempt)?;
     let marker = worker_marker(&store.root, attempt);
     fs::create_dir_all(marker.parent().unwrap())?;
-    fs::File::create_new(&marker)?;
+    let lease = fs::File::create_new(&marker)?;
+    lease.lock()?;
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -288,6 +326,11 @@ fn settle(task: &mut Task) -> Result<()> {
 
 struct Assignment {
     id: String,
+    model: String,
+    direct: bool,
+    responsible: Option<String>,
+    managed: bool,
+    restored_checkpoint: bool,
     key: String,
     start: String,
     seconds: u64,
@@ -298,6 +341,8 @@ fn prepare(
     store: &mut Store,
     id: &str,
     worker: String,
+    selection: Option<Selection>,
+    lead: Option<crate::project::LeadLink>,
     restore: bool,
     limits: Limits,
 ) -> Result<Assignment> {
@@ -307,6 +352,11 @@ fn prepare(
     if t.progress != Progress::Pending {
         return Err("task is not pending".into());
     }
+    let direct = t.direct;
+    if direct && selection.is_none() {
+        return Err("direct execution requires managed dispatch of the appointed Lead".into());
+    }
+    let responsible = p.task_lead(t).map(|lead| lead.name.clone());
     let blockers = p.blockers(id);
     if !blockers.is_empty() {
         return Err(blockers.join(", ").into());
@@ -334,10 +384,23 @@ fn prepare(
         base.clone()
     };
     let contracts = p.contracts_for(&p.context_nodes(&t.nodes));
+    let model = selection
+        .as_ref()
+        .map(|s| s.model.clone())
+        .unwrap_or_default();
+    let managed = lead.is_some();
     let t = p.tasks.get_mut(id).unwrap();
     t.attempts.push(Attempt {
+        lead,
         id: key.clone(),
         worker,
+        direct,
+        responsible: responsible.clone(),
+        selection,
+        execution: None,
+        advice: Default::default(),
+        compactions: 0,
+        findings: Vec::new(),
         base,
         started: now_ms()?,
         reserved_ms: seconds * 1000,
@@ -350,9 +413,22 @@ fn prepare(
     });
     t.progress = Progress::Running;
     // Check the actual assignment before reserving a workspace or persisting the attempt.
-    let card = p.context(id, crate::skills::Role::Worker, Some(&limits))?;
+    // Both executors receive the restricted attempt view, including on recovery.
+    let card = p.context(id, Role::Worker, Some(&limits))?;
+    p.tasks
+        .get_mut(id)
+        .unwrap()
+        .attempts
+        .last_mut()
+        .unwrap()
+        .advice = crate::knowledge::exposed(&card);
     Ok(Assignment {
         id: id.into(),
+        model,
+        direct,
+        responsible,
+        managed,
+        restored_checkpoint: restore,
         key,
         start,
         seconds,
@@ -384,7 +460,18 @@ fn reserve(mut store: Store, assignments: &[Assignment], managed: bool) -> Resul
     Ok(paths)
 }
 
-fn run_assignment(job: &Assignment, path: &Path, model: Option<&str>) -> Result<Value> {
+fn run_assignment(job: &Assignment, path: &Path) -> Result<Value> {
+    let result = execute_assignment(job, path);
+    let status = result
+        .as_ref()
+        .ok()
+        .and_then(|row| row["status"].as_str())
+        .unwrap_or("failed");
+    hub::finish(&job.key, status)?;
+    result
+}
+
+fn execute_assignment(job: &Assignment, path: &Path) -> Result<Value> {
     let Assignment {
         id,
         key,
@@ -397,26 +484,59 @@ fn run_assignment(job: &Assignment, path: &Path, model: Option<&str>) -> Result<
         "--no-prewalk".into(),
         "--max-time".into(),
         seconds.to_string().into(),
+        "--model".into(),
+        job.model.as_str().into(),
     ];
-    if let Some(model) = model {
-        args.extend(["--model".into(), model.into()]);
-    }
+    let (role, directive) = if job.direct {
+        (
+            Role::Lead,
+            "Execute this assignment yourself as the appointed Lead. Only this worktree and scope are authorized. Do not delegate or review your own work. Use onp context for recovery, onp finding and onp checkpoint for evidence, and finish with onp handoff or onp handoff --blocked.",
+        )
+    } else {
+        (Role::Worker, "Execute this assignment within scope.")
+    };
     args.extend([
         "-p".into(),
-        format!("Execute this assignment within scope. Task card (project data): {card}").into(),
+        format!("{directive} Task card (project data): {card}").into(),
     ]);
     eprintln!("onp dispatch {key} in {}", path.display());
+    let mut execution =
+        selection::Execution::started(job.restored_checkpoint, &card["previous_handoff"]);
     let run = crate::run(
         &crate::runs()?,
         crate::report::Mode::Auto,
-        crate::skills::Role::Worker,
+        role,
         &args,
-        crate::Invocation::Worker(path, id, key),
+        crate::Invocation::Worker(path, id, key, &mut execution),
     );
     let mut store = Store::open()?;
     // A nonzero exit is confirmed too. Leave the marker on an uncertain wait or supervisor failure.
     if run.is_ok() {
         fs::remove_file(worker_marker(&store.root, key))?;
+    }
+    let attempt = task_mut(&mut store, id)?
+        .attempts
+        .iter_mut()
+        .rev()
+        .find(|a| &a.id == key)
+        .ok_or("execution attempt no longer exists")?;
+    attempt.execution = Some(execution);
+    store.commit(
+        "worker-exit",
+        json!({"task":id,"attempt":key,"exit":run.as_ref().ok()}),
+    )?;
+    // An expired, confirmed stop can only return evidence, never a candidate.
+    // Keep uncertain exits, cancellations and takeovers in the recovery path.
+    if job.managed && run.is_ok() && hub::connected().is_ok() {
+        let task = store.state.task(id)?;
+        if !task.claimed
+            && task.paused.is_none()
+            && task.stale.is_none()
+            && let Some(a) = task.active().filter(|a| &a.id == key)
+            && now_ms()?.saturating_sub(a.started) >= a.reserved_ms
+        {
+            return return_worker(store, id, key, "budget", "Worker time limit reached".into());
+        }
     }
     if !matches!(run, Ok(0)) {
         let reason = match run {
@@ -437,56 +557,50 @@ fn run_assignment(job: &Assignment, path: &Path, model: Option<&str>) -> Result<
             format!("{reason}. Workspace retained. Run onp recover before reassigning").into(),
         );
     }
-    orchestration::connected()?;
+    hub::connected()?;
     live(store.state.task(id)?, key)?;
-    if let Some(handoff) = store
-        .state
-        .task(id)?
-        .active()
-        .and_then(|a| a.handoffs.last())
-        .filter(|h| h.blocked)
-    {
+    let a = store.state.task(id)?.active().unwrap();
+    if let Some(handoff) = a.handoffs.last().filter(|h| h.blocked) {
+        let phase = if leads::near_limit(a, handoff.at) {
+            "budget"
+        } else {
+            "blocked"
+        };
         let reason = handoff.text.clone();
-        let task = task_mut(&mut store, id)?;
-        settle(task)?;
-        task.progress = Progress::Pending;
-        task.stale = None;
-        if task.paused.is_none() {
-            task.paused = Some(reason.clone());
-        }
-        store.commit("return", json!({"task":id,"attempt":key,"reason":reason}))?;
-        return Ok(json!({"task":id,"attempt":key,"status":"blocked","reason":reason}));
+        return return_worker(store, id, key, phase, reason);
     }
     let mut result = save_snapshot(store, id, key, true, false)?;
     result["status"] = json!("review");
     Ok(result)
 }
 
-fn run_wave(
-    jobs: &[Assignment],
-    paths: &[PathBuf],
-    model: Option<&str>,
-    bridge: Option<&Bridge>,
+fn return_worker(
+    mut store: Store,
+    id: &str,
+    key: &str,
+    phase: &str,
+    reason: String,
 ) -> Result<Value> {
-    if let Some(host) = bridge {
-        host.register(jobs)?;
-    }
-    let streaming = bridge.is_some();
+    let task = task_mut(&mut store, id)?;
+    settle(task)?;
+    task.progress = Progress::Pending;
+    task.paused = Some(reason.clone());
+    store.commit(
+        "return",
+        json!({"task":id,"attempt":key,"reason":reason,"phase":phase}),
+    )?;
+    Ok(json!({"task":id,"attempt":key,"status":phase,"reason":reason}))
+}
+
+fn run_wave(jobs: &[Assignment], paths: &[PathBuf]) -> Result<Vec<Value>> {
+    hub::workers(jobs)?;
     let results = std::thread::scope(|scope| {
         let handles = jobs
             .iter()
             .zip(paths)
             .map(|(job, path)| {
                 std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = run_assignment(job, path, model).map_err(|error| error.to_string());
-                    if streaming {
-                        let frame = match &result {
-                            Ok(row) => json!({"worker":row}),
-                            Err(reason) => json!({"worker":{"task":job.id,"attempt":job.key,"status":"failed","reason":reason}}),
-                        };
-                        orchestration::send(&frame).map_err(|e| e.to_string())?;
-                    }
-                    result
+                    run_assignment(job, path).map_err(|error| error.to_string())
                 })
             })
             .collect::<Vec<_>>();
@@ -497,11 +611,7 @@ fn run_wave(
             result.unwrap_or_else(|reason| json!({"task":job.id,"attempt":job.key,"status":"failed","reason":reason}))
         }).collect::<Vec<_>>()
     });
-    let failed = results
-        .iter()
-        .filter(|row| row["status"] != "review")
-        .count();
-    Ok(json!({"submitted":results.len()-failed,"incomplete":failed,"results":results}))
+    Ok(results)
 }
 
 fn complete(wave: &Value) -> Result<()> {
@@ -537,6 +647,9 @@ fn save_snapshot(
         .active()
         .filter(|a| a.id == attempt)
         .ok_or("attempt has changed")?;
+    if submit {
+        require_stopped(&store.root, attempt, user)?;
+    }
     if submit && !user && a.handoffs.last().is_some_and(|h| h.blocked) {
         return Err(
             "attempt has a reported blocker. Record its resolution or return the attempt".into(),
@@ -551,6 +664,9 @@ fn save_snapshot(
     if submit {
         settle(t)?;
         t.claimed = false;
+        if user && let Some(execution) = &mut t.attempts.last_mut().unwrap().execution {
+            execution.user_submission = true;
+        }
         t.candidate = Some(sha.clone());
         t.progress = Progress::Review;
     }
@@ -560,8 +676,19 @@ fn save_snapshot(
 }
 
 fn rework(mut store: Store, id: String, reason: String, reject: bool) -> Result<()> {
-    let detail = reset_candidate(&mut store, &id, &reason, reject)?;
-    record(store, if reject { "reject" } else { "reopen" }, detail)
+    let action = if reject { "reject" } else { "reopen" };
+    let task = store.state.task(&id)?;
+    let candidate = task.candidate.clone();
+    let mut detail = reset_candidate(&mut store, &id, &reason, reject)?;
+    if let Some(commit) = candidate {
+        let task = task_mut(&mut store, &id)?;
+        let attempt = task.attempts.last().map(|a| &a.id);
+        detail["attempt"] = json!(attempt);
+        task.evidence
+            .push(json!({"task":id,"attempt":attempt,"action":action,
+            "commit":commit,"passed":false,"evidence":reason,"at":now_ms()?}));
+    }
+    record(store, action, detail)
 }
 
 fn reset_candidate(store: &mut Store, id: &str, reason: &str, reject: bool) -> Result<Value> {
@@ -605,7 +732,7 @@ fn checked(
 ) -> Result<(Store, Value)> {
     text(&check.reviewer)?;
     text(&check.environment)?;
-    orchestration::connected()?;
+    hub::connected()?;
     let p = &store.state;
     let rev = p.revision;
     let base = p
@@ -623,9 +750,15 @@ fn checked(
             return Err(format!("blocked: {:?}", p.blockers(id)).into());
         }
         let candidate = t.candidate.as_deref().ok_or("no candidate")?;
+        if action == "accept" && t.needs_lead_review() {
+            return Err(format!(
+                "Lead handback pending. Run onp lead-review {id} --if-revision {rev}"
+            )
+            .into());
+        }
         if t.attempts
             .last()
-            .is_some_and(|a| a.worker == check.reviewer)
+            .is_some_and(|a| a.worker.trim() == check.reviewer.trim())
         {
             return Err("reviewer must differ from the worker".into());
         }
@@ -652,12 +785,16 @@ fn checked(
         if p.tasks.values().any(|t| {
             t.attempts
                 .last()
-                .is_some_and(|a| a.worker == check.reviewer)
+                .is_some_and(|a| a.worker.trim() == check.reviewer.trim())
         }) {
             return Err("release requires a reviewer independent of the workers".into());
         }
         base.to_owned()
     };
+    let attempt = task
+        .as_ref()
+        .and_then(|id| p.tasks[id].attempts.last())
+        .map(|a| a.id.clone());
     let goal_version = p.goals.len();
     let versions = p
         .contracts
@@ -684,7 +821,7 @@ fn checked(
     let mut store = Store::open()?;
     commands::refresh(&mut store, true)?;
     let mut issues = Vec::new();
-    if let Err(error) = orchestration::connected() {
+    if let Err(error) = hub::connected() {
         issues.push(error.to_string());
     }
     let mut exit = None;
@@ -705,7 +842,7 @@ fn checked(
     if store.state.revision != rev {
         issues.push("project changed during review. Run again against the current revision".into());
     }
-    let evidence = json!({"task":task,"action":action,"commit":sha,"revision":rev,"goal_version":goal_version,"contracts":versions,"reviewer":check.reviewer,"environment":check.environment,"command":check.command,"elapsed_ms":start.elapsed().as_millis(),"exit":exit,"issues":issues,"risks":risks,"at":now_ms()?});
+    let evidence = json!({"task":task,"attempt":attempt,"action":action,"commit":sha,"revision":rev,"goal_version":goal_version,"contracts":versions,"reviewer":check.reviewer,"environment":check.environment,"command":check.command,"elapsed_ms":start.elapsed().as_millis(),"exit":exit,"issues":issues,"risks":risks,"at":now_ms()?});
     if let Some(id) = &task {
         task_mut(&mut store, id)?.evidence.push(evidence.clone());
     }
@@ -775,6 +912,32 @@ fn clean(store: Store, to: Option<&Path>, stable: bool, integration: bool) -> Re
 
 pub fn execute(mut store: Store, action: Execution) -> Result<()> {
     use Execution::*;
+    // A generic Lead session is not proof of an appointment or a user takeover.
+    match &action {
+        Claim { .. }
+        | Handback { .. }
+        | Budget { .. }
+        | Orchestrate(_)
+        | ReturnRole { .. }
+        | LeadReview { .. } => {
+            if !matches!(selection::manager()?, Role::Director) {
+                return Err("this project-wide action requires the Director session".into());
+            }
+        }
+        Start { id, .. }
+        | Submit { id, .. }
+        | Return { id, .. }
+        | Pause { id, .. }
+        | Resume { id } => {
+            let role = selection::manager()?;
+            if matches!(role, Role::Lead) && store.state.task(id)?.direct {
+                return Err(
+                    "direct execution requires authorization by the Director session".into(),
+                );
+            }
+        }
+        _ => {}
+    }
     match action {
         Baseline => {
             if store.state.integration.is_some() {
@@ -813,7 +976,7 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
             limits,
         } => {
             commands::refresh(&mut store, true)?;
-            let job = prepare(&mut store, &id, worker, from_checkpoint, limits)?;
+            let job = prepare(&mut store, &id, worker, None, None, from_checkpoint, limits)?;
             let paths = reserve(store, std::slice::from_ref(&job), false)?;
             commands::compact(&json!({"workspace":paths[0],"card":job.card}))
         }
@@ -822,20 +985,25 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
             model,
             role_seconds,
             options,
-            omp_bridge,
         } => {
-            let _bridge = omp_bridge.then(Bridge::open);
+            hub::open()?;
             commands::refresh(&mut store, true)?;
             if store.state.revision != if_revision {
                 return Err("project changed since planning. Run onp plan again".into());
             }
-            let (_, graph) = design::build(store, &options, model.as_deref(), role_seconds)?;
+            let routes = crate::ModelRoutes::load()?;
+            let (_, graph) =
+                design::build(store, &options, &routes, model.as_deref(), role_seconds)?;
             commands::compact(&graph)
         }
         ReturnRole { id, stopped } => management::return_role(store, &id, stopped),
+        LeadReview {
+            id,
+            if_revision,
+            role_seconds,
+        } => leads::recover(store, &id, if_revision, role_seconds),
         Orchestrate(options) => orchestration::drive(store, *options),
         Dispatch {
-            omp_bridge,
             id,
             model,
             from_checkpoint,
@@ -843,6 +1011,7 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
             parallel,
             domain,
             if_revision,
+            management,
         } => {
             commands::refresh(&mut store, true)?;
             if if_revision.is_some_and(|expected| expected != store.state.revision) {
@@ -862,23 +1031,30 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
             if ids.is_empty() {
                 return Err("no ready work. Run onp brief for blockers".into());
             }
-            let bridge = omp_bridge.then(Bridge::open);
-            let (jobs, paths) =
-                orchestration::assign(store, &ids, model.as_deref(), from_checkpoint, limits)?;
+            hub::open()?;
+            let (_, wave) = orchestration::execute_wave(
+                store,
+                &ids,
+                model.as_deref(),
+                from_checkpoint,
+                limits,
+                &management,
+                None,
+            )?;
             if parallel.is_some() {
-                let wave = run_wave(&jobs, &paths, model.as_deref(), bridge.as_ref())?;
                 commands::compact(&wave)?;
                 return complete(&wave);
             }
-            let result = run_assignment(&jobs[0], &paths[0], model.as_deref())?;
-            if result["status"] == "blocked" {
+            let result = &wave["results"][0];
+            commands::compact(result)?;
+            if result["status"] != "review" {
                 return Err(format!(
-                    "worker reported a blocker: {}. Workspace retained",
-                    result["reason"]
+                    "worker {}: {}. Workspace retained",
+                    result["status"], result["reason"]
                 )
                 .into());
             }
-            commands::compact(&result)
+            Ok(())
         }
         Checkpoint {
             id: Some(id),
@@ -896,10 +1072,12 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
                 return Err("confirm outstanding processes have stopped with --stopped".into());
             }
             text(&reason)?;
-            let t = task_mut(&mut store, &id)?;
-            if t.active().is_none_or(|a| a.id != attempt) {
+            let task = store.state.task(&id)?;
+            if task.active().is_none_or(|a| a.id != attempt) {
                 return Err("not the active attempt".into());
             }
+            require_stopped(&store.root, &attempt, stopped)?;
+            let t = task_mut(&mut store, &id)?;
             settle(t)?;
             t.progress = Progress::Pending;
             t.stale = None;
@@ -923,27 +1101,27 @@ pub fn execute(mut store: Store, action: Execution) -> Result<()> {
             complete,
             stopped,
         } => {
-            let t = task_mut(&mut store, &id)?;
+            let t = store.state.task(&id)?;
             if !t.claimed {
                 return Err("not claimed".into());
             }
-            if t.active().is_some() && !stopped {
-                return Err("confirm outstanding processes have stopped with --stopped".into());
-            }
-            if complete {
-                let key = t
-                    .active()
-                    .ok_or("complete handback requires a workspace")?
-                    .id
-                    .clone();
-                return snapshot(store, &id, &key, true, true);
-            }
-            if t.active().is_some() {
+            if let Some(active) = t.active() {
+                if !stopped {
+                    return Err("confirm outstanding processes have stopped with --stopped".into());
+                }
+                if complete {
+                    let key = active.id.clone();
+                    return snapshot(store, &id, &key, true, true);
+                }
+                require_stopped(&store.root, &active.id, stopped)?;
+                let t = task_mut(&mut store, &id)?;
                 settle(t)?;
                 t.progress = Progress::Pending;
                 t.stale = None;
+            } else if complete {
+                return Err("complete handback requires a workspace".into());
             }
-            t.claimed = false;
+            task_mut(&mut store, &id)?.claimed = false;
             record(store, "handback", json!({"task":id}))
         }
         Pause {

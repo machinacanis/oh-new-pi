@@ -174,9 +174,16 @@ pub fn merge(root: &Path, base: &str, candidate: &str) -> Result<String> {
 }
 
 pub fn inspect<T>(root: &Path, sha: &str, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = checkout(
         root,
-        &format!("inspect-{}-{}", now_ms()?, process::id()),
+        &format!(
+            "inspect-{}-{}-{}",
+            now_ms()?,
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ),
         sha,
     )?;
     let result = action(&dir);
