@@ -108,9 +108,20 @@ const server = createServer(async (req, res) => {
   } else if (!wrote && body.includes(goal)) {
     assert.equal(JSON.parse(body).model, 'workerprobe');
     assert.equal(JSON.parse(body).reasoning_effort, 'low');
-    wrote = true;
-    await releaseWorker.promise;
-    command = { args: ['handoff', 'calculated order total'], files: [{ path: 'total.ts', content: 'export const total = 12\n' }] };
+    const tools = request.tools.map(t => t.function.name);
+    assert.ok(tools.includes('onp'));
+    assert.deepEqual(tools.filter(t => ['bash','eval','task','read','grep','glob','edit','write'].includes(t)), []);
+    const inputs = request.messages.filter(m => m.role === 'tool');
+    if (!inputs.length) {
+      await releaseWorker.promise;
+      command = { args: ['route','--path','orders.txt','--line','2'] };
+    } else {
+      const amounts = JSON.stringify(inputs).match(/amounts: (\d+), (\d+)/);
+      assert.ok(amounts, 'Worker must receive order amounts from its assigned graph source');
+      const total = Number(amounts[1]) + Number(amounts[2]);
+      wrote = true;
+      command = { args: ['handoff', 'calculated order total'], files: [{ path: 'total.ts', content: `export const total = ${total}\n` }] };
+    }
   }
   if (command) delta.tool_calls = [{ index: 0, id: 'call_1', type: 'function', function: { name: 'onp', arguments: JSON.stringify(command) } }];
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -132,7 +143,9 @@ async function until(label, matches, timeout = 5000) {
     });
     if (!event) break;
   }
-  assert.fail(`Timed out waiting for ${label}`);
+  // A final redraw can arrive while the control client is attaching to stdout.
+  const last = tmux(...capture);
+  if (!matches(last)) assert.fail(`Timed out waiting for ${label}; focus: ${last.split('\n').find(s => s.includes('❯'))?.trim()}`);
 }
 async function submit(command) {
   send('-l', `${command} `);
@@ -222,7 +235,7 @@ modelRoles: {default: lab/panelprobe, smol: lab/panelprobe, slow: lab/panelprobe
   run('git', 'init', '-q');
   run('git', 'config', 'user.name', 'Local');
   run('git', 'config', 'user.email', 'local@example.invalid');
-  writeFileSync(join(cwd, 'orders.txt'), 'Read the requirements for totals');
+  writeFileSync(join(cwd, 'orders.txt'), 'Read the requirements for totals\namounts: 5, 7\n');
   run('git', 'add', 'orders.txt');
   run('git', 'commit', '-qm', 'base');
 
@@ -325,7 +338,7 @@ modelRoles: {default: lab/panelprobe, smol: lab/panelprobe, slow: lab/panelprobe
     verify: 'Check duplicate orders', troubleshoot: 'Contact the store owner' }));
   const appoint = invoke => invoke('appoint', 'store', 'Atlas', '--remit', 'Order summaries', '--exclusions', 'Payment handling',
     '--model', 'lab/panelprobe', '--reason', 'Invoice experience', '--guide', guide);
-  cli('node', 'order', 'Order summary', '--domain', 'store');
+  cli('node', 'order', 'Order summary', '--domain', 'store', '--file', 'orders.txt');
   appoint(cli);
   cli('task', 'total', goal, '--node', 'order', '--owner', 'store', '--scope', 'total.ts',
     '--accept', 'Show the sum', '--seconds', '30', '--exclusions', 'Payment handling');
@@ -356,7 +369,6 @@ modelRoles: {default: lab/panelprobe, smol: lab/panelprobe, slow: lab/panelprobe
   assert.equal(decision().seen, false);
   await submit('/onp');
   await until('root menu', home);
-  console.log(tmux(...capture).trim());
   await move('决定', 'Down');
   await move('任务', 'Up');
   send('Escape');
@@ -629,6 +641,7 @@ modelRoles: {default: lab/panelprobe, smol: lab/panelprobe, slow: lab/panelprobe
   console.log('TUI /onp report saved three Director sessions without another request or unrelated project data');
   console.log('Bare onp: Director discussion, conversational creation and restart with pending work passed');
 } catch (error) {
+  console.error('Panel failure:', error.stack);
   if (observer) {
     const screen = spawnSync('tmux', [...socket, ...capture], options);
     const status = spawnSync(binary, ['status'], options);
