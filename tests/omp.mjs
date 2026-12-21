@@ -38,19 +38,19 @@ async function recoveryRequest(res, text, tools) {
     recoveryCalls.push('summary');
     return reply(res, 'native-summary-only');
   }
-  if (!tools.some(tool => tool.function?.name === 'bash')) {
+  if (!tools.some(tool => tool.function?.name === 'onp')) {
     auxiliaryCalls++;
     return reply(res, 'auxiliary');
   }
   const turn = recoveryCalls.filter(call => call === scenario).length + 1;
   recoveryCalls.push(scenario);
-  const bash = command => reply(res, 'Checking', { name: 'bash', input: { command } });
+  const onp = (...args) => reply(res, 'Checking', { name: 'onp', input: { args } });
   assert.match(text, /managed-contract/);
   assert.match(text, /recover-acceptance/);
   if (scenario === 'interrupted') {
     if (turn === 1) {
       assert.match(text, /optional-advice/);
-      return bash(`onp finding 'retry disproved' --evidence 'private-file:1' --experience note --version 1`);
+      return onp('finding', 'retry disproved', '--evidence', 'private-file:1', '--experience', 'note', '--version', '1');
     }
     interrupted.resolve(res);
     return; // The supervisor terminates this worker while its next request is still in flight.
@@ -61,7 +61,7 @@ async function recoveryRequest(res, text, tools) {
   if (turn === 1) {
     const { task } = JSON.parse((await invoke('history', 'recover')).stdout);
     await invoke('notify', 'recover', task.attempts.at(-1).id, 'api', 'replay-after-compaction');
-    return bash(`onp finding 'next check is a duplicate request' --kind next --evidence 'trace-27'`);
+    return onp('finding', 'next check is a duplicate request', '--kind', 'next', '--evidence', 'trace-27');
   }
   assert.equal(text.includes('replay-after-compaction'), turn === 2 || turn === 3);
   if (turn === 2) {
@@ -71,7 +71,7 @@ async function recoveryRequest(res, text, tools) {
   assert.match(text, /native-summary-only/);
   assert.match(text, /next check is a duplicate request/);
   assert.match(text, /trace-27/);
-  if (turn === 3) return bash(`onp handoff 'recovered both findings'`);
+  if (turn === 3) return onp('handoff', 'recovered both findings');
   return reply(res, 'Finished');
 }
 const server = createServer(async (req, res) => {
@@ -91,17 +91,10 @@ const server = createServer(async (req, res) => {
     const skill = role === 'sub' ? 'Worker' : ({ architect: 'Architect', lead: 'Domain Lead', reviewer: 'Reviewer', worker: 'Worker' })[scenario] ?? 'Director';
     assert.equal(text.includes('# ONP workflow'), scenario !== 'observe', `${scenario} ${role} shared Skill`);
     assert.equal(text.includes(`ONP ${skill}.`), scenario !== 'observe', `${scenario} ${role} role Skill`);
-    if (role === 'sub') {
-      assert.ok(!text.includes('You are the ONP Director'));
-      assert.ok(text.includes('No bash or eval'));
-    } else if (scenario !== 'observe') {
+    if (scenario !== 'observe') {
       const available = new Set(tools.map(tool => tool.function?.name));
-      if (scenario === 'lead' || scenario === 'reviewer') {
-        assert.ok(text.includes('available eval language'));
-      } else {
-        assert.ok(available.has('bash'));
-        assert.ok(text.includes(available.has('eval') ? 'Use bash for single onp commands' : 'Use bash to run onp'));
-      }
+      assert.ok(available.has('onp'), [...available].join(','));
+      for (const name of ['bash', 'eval', 'task', 'write', 'edit', 'lsp']) assert.ok(!available.has(name), name);
     }
   }
   requests.push({ role, policy: text.includes('You are the ONP Director') });
@@ -153,12 +146,13 @@ const server = createServer(async (req, res) => {
     }
   }
   const calls = {
-    worker: text.includes('managed-acceptance') && { name: 'bash', input: { command: `onp handoff 'verified on baseline'` } },
+    worker: text.includes('managed-acceptance') && { name: 'onp', input: { args: ['handoff', 'verified on baseline'] } },
     direct: { name: 'read', input: { path: 'private-file' } },
-    prune: { name: 'bash', input: { command: 'onp brief' } },
-    lead: { name: 'eval', input: { language: 'js', code: `print(JSON.parse(await sh('onp brief')).goal)` } },
-    reviewer: { name: 'eval', input: { language: 'py', code: `import json\nprint(json.loads(sh('onp brief'))['goal'])` } },
-    full: {
+    prune: { name: 'onp', input: { args: ['brief'] } },
+    lead: { name: 'onp', input: { args: ['brief'] } },
+    reviewer: { name: 'onp', input: { args: ['brief'] } },
+    full: { name: 'onp', input: { args: ['plan'] } },
+    observe: {
       name: 'task',
       input: {
         context: 'private-context',
@@ -176,8 +170,8 @@ const server = createServer(async (req, res) => {
   const tool = wave
     ? firstInWave && wave === 'left'
       ? { name: 'read', input: { path: 'private-file' } }
-      : waveRequests.get(wave) === (wave === 'left' ? 2 : 1) && { name: 'bash', input: { command: wave === 'left'
-          ? `onp handoff 'left checked'` : `onp handoff --blocked 'missing requirement'` } }
+      : waveRequests.get(wave) === (wave === 'left' ? 2 : 1) && { name: 'onp', input: { args: wave === 'left'
+          ? ['handoff', 'left checked'] : ['handoff', '--blocked', 'missing requirement'] } }
     : intervention
       ? intervention.requests === 1 && { name: 'read', input: { path: 'private-file' } }
       : role === 'main' && requests.filter((r) => r.role === 'main').length === 1 && calls[scenario];
@@ -300,8 +294,8 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
     const observe = scenario === 'observe';
     const director = !observe && !rolesToRun.includes(scenario);
     const flags = observe ? ['--observe'] : director ? [] : ['--role', scenario];
-    const useEval = scenario === 'lead' || scenario === 'reviewer';
-    const sessionArgs = useEval ? args.map((arg) => arg === 'read,task,bash' ? 'eval' : arg) : args;
+    const roleQuery = scenario === 'lead' || scenario === 'reviewer';
+    const sessionArgs = roleQuery ? args.map((arg) => arg === 'read,task,bash' ? 'eval' : arg) : args;
     const { stderr, stdout } = await invoke('run', ...flags, ...sessionArgs);
     const id = /onp run (\d+-\d+)/.exec(stderr)?.[1];
     assert.ok(id, stderr);
@@ -310,9 +304,9 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
     assert.equal(statSync(dir).mode & 0o077, 0);
     assert.doesNotMatch(log, /private-(input|content|file|reply)|local-dummy-key/);
     const roles =
-      scenario === 'full'
+      observe
         ? ['main', 'sub', 'main']
-        : scenario === 'direct' || scenario === 'prune' || useEval
+        : scenario === 'direct' || scenario === 'prune' || scenario === 'full' || roleQuery
           ? ['main', 'main']
           : ['main'];
     const workload = requests.filter((r) => r.role !== 'auxiliary');
@@ -349,7 +343,7 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
     assert.equal(main[0].input_delta, null);
     assert.deepEqual(main[0].preceding_tools, {});
     assert.ok(main.every(t => Number.isInteger(t.assistant_ms) && t.assistant_ms <= t.offset_ms - t.request_offset_ms), log);
-    if (scenario === 'full') {
+    if (observe) {
       fullRun = dir;
       assert.deepEqual(
         report.turns.filter((t) => t.role === 'sub').map((t) => t.depth),
@@ -358,10 +352,10 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
       );
       assert.equal(report.subagent_tokens, 130, log);
     }
-    if (scenario === 'direct' || scenario === 'prune' || scenario === 'full' || useEval) {
+    if (scenario === 'direct' || scenario === 'prune' || scenario === 'full' || roleQuery || observe) {
       assert.equal(report.tool_calls, 1, log);
       assert.equal(report.tool_errors, 0, log);
-      const category = useEval ? 'eval' : { direct: 'read', prune: 'onp', full: 'task' }[scenario];
+      const category = observe ? 'task' : scenario === 'direct' ? 'read' : 'onp';
       const output = main[1].preceding_tools[category];
       assert.ok(output.text_bytes > 0 && output.count === 1 && output.errors === 0, log);
       assert.deepEqual(report.tool_outputs, main[1].preceding_tools);
@@ -382,13 +376,13 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
   assert.equal(statSync(firstFile).mode & 0o077, 0);
   assert.doesNotMatch(firstText, /private-|project-graph-goal|local-dummy-key|onplab|onp-omp-|events.jsonl/);
   assert.equal(firstReport.runs.length, 9);
-  assert.equal(firstReport.usage.known_total, 15 * 130);
-  assert.equal(firstReport.usage.request_hooks, 15);
+  assert.equal(firstReport.usage.known_total, 16 * 130);
+  assert.equal(firstReport.usage.request_hooks, 16);
   assert.equal(firstReport.usage.by_role.subagent.known_total, 130);
-  assert.equal(firstReport.usage.by_role.director.known_total, 8 * 130);
-  assert.equal(firstReport.usage.by_kind.interactive_director.known_total, 8 * 130);
+  assert.equal(firstReport.usage.by_role.director.known_total, 9 * 130);
+  assert.equal(firstReport.usage.by_kind.interactive_director.known_total, 9 * 130);
   assert.equal(firstReport.usage.by_kind.subagent.known_total, 130);
-  assert.equal(firstReport.usage.by_phase.initialization.known_total, 15 * 130);
+  assert.equal(firstReport.usage.by_phase.initialization.known_total, 16 * 130);
   assert.ok(firstReport.runs.every(r => r.turns.every(t => t.phase === 'initialization')));
   assert.deepEqual(firstReport.usage.routes, { direct: 1, full: 1, prune: 1, unreported: 1 });
   assert.ok(firstReport.usage.injection.guidance_bytes > 0);
@@ -456,20 +450,20 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
   writeFileSync(batch, JSON.stringify([
     { ...base, id: 'leftCopy', goal: 'private-input left outcome', scope: ['copy'] },
     { ...base, id: 'leftOverlap', goal: 'check left outcome', scope: ['left/test'] },
-    { ...base, id: 'follow', goal: 'inspect delivery', nodes: ['follow'], scope: ['report'], needs: ['left'], direct: true },
+    { ...base, id: 'follow', goal: 'inspect delivery', nodes: ['follow'], scope: ['report'], needs: ['left'] },
     { ...base, id: 'audit', goal: 'check frames', nodes: ['audit'], owner: 'audit', scope: ['checks'] },
     { ...base, id: 'isolated', goal: 'unrelated-work', nodes: ['isolated'], owner: 'other', scope: ['other'] },
   ]));
   await invoke('batch', batch);
   await invoke('task', 'unclear', 'missing non-goals', '--node', 'first', '--owner', 'delivery',
     '--scope', 'unclear', '--accept', 'clear', '--seconds', '12');
-  await invoke('task', 'vacancy', 'direct without Lead', '--node', 'entry', '--owner', 'service',
-    '--scope', 'vacancy', '--accept', 'confirmed', '--seconds', '12', '--direct');
+  await assert.rejects(invoke('task', 'vacancy', 'direct without Lead', '--node', 'entry', '--owner', 'service',
+    '--scope', 'vacancy', '--accept', 'confirmed', '--seconds', '12', '--direct'), /--direct/);
   await assert.rejects(invoke('task', 'empty', ' ', '--node', 'first', '--owner', 'delivery',
     '--scope', 'empty', '--accept', 'clear'), /goal/);
   const pending = (await query('summary', '--since', String(beforeTeam))).tasks;
   assert.match(pending.unclear.blockers.join(), /missing task exclusions/);
-  assert.match(pending.vacancy.blockers.join(), /appointed Lead/);
+  assert.ok(!pending.vacancy);
   const plan = await query('plan', '--domain', 'delivery', '--parallel', '2');
   assert.deepEqual(plan.selected, ['left', 'right']);
   assert.equal(plan.deferred.leftCopy, 'duplicate delivery held by left');
@@ -490,11 +484,11 @@ modelRoles: {default: onplab/private-model, smol: onplab/private-model, slow: on
   assert.deepEqual(left.division.related.right.scope, ['right']);
   assert.equal(left.division.related.audit.domain, 'audit');
   assert.equal(left.division.related.follow.relation, 'consumer');
-  assert.equal(left.division.related.follow.direct, true);
+  assert.equal(left.division.related.follow.direct, false);
   assert.doesNotMatch(JSON.stringify(left), /unrelated-work|Tess|private-selection-reason|private-guide/);
   const direct = await query('context', 'follow');
-  assert.equal(direct.division.role, 'lead');
-  assert.equal(direct.return_to, 'Director');
+  assert.equal(direct.division.role, 'worker');
+  assert.equal(direct.return_to, 'Delta');
   assert.equal(direct.division.related.left.relation, 'prerequisite');
   for (const [role, recipient] of [['director', 'user'], ['lead', 'Director']]) {
     const card = await query('context', 'left', '--role', role);

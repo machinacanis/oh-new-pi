@@ -97,7 +97,7 @@ pub enum Command {
         #[arg(long)]
         through: u64,
     },
-    /// Reassign unoccupied, pending work to its Lead or to a Worker.
+    /// Transfer legacy assignments to a Worker or narrow idle Worker scope.
     Transfer {
         task: String,
         #[arg(long, value_enum)]
@@ -113,7 +113,6 @@ pub enum Command {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Executor {
-    Lead,
     Worker,
 }
 
@@ -729,9 +728,6 @@ pub fn execute(command: Command, expected: Option<u64>) -> Result<()> {
             {
                 return Err("transfer needs idle pending work and a reason".into());
             }
-            if matches!(to, Executor::Lead) && p.task_lead(t).is_none() {
-                return Err("transfer requires an appointed Lead".into());
-            }
             if scope
                 .iter()
                 .any(|path| !t.scope.iter().any(|s| Path::new(path).starts_with(s)))
@@ -746,7 +742,8 @@ pub fn execute(command: Command, expected: Option<u64>) -> Result<()> {
             if let Some(s) = exclusions {
                 t.exclusions = s;
             }
-            t.direct = matches!(to, Executor::Lead);
+            let Executor::Worker = to;
+            t.direct = false;
             detail["direct"] = json!(t.direct);
             detail["scope"] = json!(t.scope);
             p.model_choices.remove(&task);

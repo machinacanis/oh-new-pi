@@ -161,22 +161,10 @@ fn inspect(
         if reply.try_exists()? {
             return Err("role output path already exists".into());
         }
-        let mut args: Vec<OsString> = [
-            "--no-session",
-            "--no-prewalk",
-            "--no-context-files",
-            "--no-rules",
-            "--no-skills",
-            "--no-extensions",
-            "--no-lsp",
-            "--only-mcp=onp-none",
-            "--tools",
-            "read,grep,glob",
-            "--max-time",
-        ]
-        .into_iter()
-        .map(Into::into)
-        .collect();
+        let mut args: Vec<OsString> = ["--no-session", "--no-prewalk", "--max-time"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
         args.push(seconds.to_string().into());
         args.extend([
             "--model".into(),

@@ -2,7 +2,7 @@ import { startHost } from './host.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -83,6 +83,9 @@ async function fixture(scenario) {
     integrate: '按刚才的分工都做完。独立审查，有问题每项可以返工一次。本地用仓库里的检查，先别发布。',
     release: '再跑一次相同的检查，通过就发布这个版本。',
   };
+  const call = (args, files) => ({tool_calls:[{index:0,id:'managed_action',type:'function',
+    function:{name:'onp',arguments:JSON.stringify({args,files})}}]});
+  let proposal;
   async function speak(step) {
     const proc = promisify(execFile)(binary, ['run', '--', '--offline', '--no-session', '--no-extensions',
       '--no-title', '--no-prewalk', '--no-context-files', '--no-rules', '--no-skills', '--no-lsp',
@@ -90,7 +93,12 @@ async function fixture(scenario) {
       { cwd, env, timeout: 45000 });
     proc.child.stdin.end();
     const { stdout } = await proc;
-    assert.match(stdout, /Step recorded/);
+    assert.match(stdout, /Operator action required/);
+    assert.equal(cliRevision(), proposal.revision, 'noninteractive model must not grant its request');
+    const trusted = promisify(execFile)(binary, proposal.args, { cwd, env, timeout: 45000 });
+    trusted.child.stdin.end(proposal.input);
+    await trusted;
+    function cliRevision() { return step === 'plan' && !existsSync(join(cwd,'.omp/onp/project.json')) ? 0 : cli('status').revision; }
   }
   function respond(messages, model) {
     const prompt = messages.filter(m => m.role === 'user').flatMap(m =>
@@ -151,33 +159,32 @@ async function fixture(scenario) {
       const step = Object.keys(conversation).find(key => prompt.includes(conversation[key]));
       if (step) {
         const result = messages.find(m => m.role === 'tool');
-        if (result) return { content: 'Step recorded' };
+        if (result) return { content: 'Operator action required' };
         const text = messages.flatMap(m => typeof m.content === 'string' ? m.content : m.content.map(p => p.text)).join('\n');
         const graph = { nodes: [{ id: 'publish', domain: 'producer', description: 'Publish the line', files: ['alpha'], uses: [] }] };
-        let command;
         if (step === 'plan') {
           assert.match(text, /No ONP project yet/);
-          command = `onp init --map - -- '${goal}' <<'GRAPH'\n${JSON.stringify(graph)}\nGRAPH`;
+          proposal = { args: ['init','--map','-','--',goal], input: JSON.stringify(graph), revision: 0 };
         } else {
           const brief = JSON.parse(text.match(/ONP brief \(project data[^\n]+\n(\{.*\})/)[1]);
           const { revision, focus } = brief;
           if (step === 'design') {
             assert.equal(focus.next, 'plan');
-            command = `onp design --if-revision ${revision} --scope alpha --scope beta --role-seconds 10`;
+            proposal = { revision, args: ['design','--if-revision',String(revision),'--scope','alpha','--scope','beta','--role-seconds','10'] };
           } else if (step === 'approve') {
             assert.equal(focus.text, 'Use plain text');
             assert.equal(focus.reason, 'Readers expect text');
-            command = `onp --at-revision ${revision} approve ${focus.id} ${focus.version} user`;
+            proposal = { revision, args: ['--at-revision',String(revision),'approve',focus.id,String(focus.version),'user'] };
           } else if (step === 'integrate') {
             assert.equal(focus.task, 'alpha');
             assert.equal(focus.next, 'dispatch');
-            command = `onp orchestrate --if-revision ${revision} --role-seconds 10 --review-model lab/review --max-rework 1 --reviewer qa --environment local -- node verify.cjs`;
+            proposal = { revision, args: ['orchestrate','--if-revision',String(revision),'--role-seconds','10','--review-model','lab/review','--max-rework','1','--reviewer','qa','--environment','local','--','node','verify.cjs'] };
           } else {
             assert.equal(focus.next, 'release');
-            command = `onp --at-revision ${revision} release --reviewer qa --environment local -- node verify.cjs`;
+            proposal = { revision, args: ['--at-revision',String(revision),'release','--reviewer','qa','--environment','local','--','node','verify.cjs'] };
           }
         }
-        return { tool_calls: [{ index: 0, id: 'project_step', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } }] };
+        return call(proposal.args);
       }
     }
     if (prompt.includes('ONP_DESIGN_ARCHITECT')) {
@@ -246,7 +253,6 @@ async function fixture(scenario) {
       const taskId = ['cycle', 'missing'].includes(phase) ? 'extra' : id;
       return json({ guide, tasks: [{ id: taskId, goal: `build-file-${taskId}`, accept: 'One approved line', choice: selected,
         exclusions: `Do not change ${id === 'alpha' ? 'beta' : 'alpha'}`,
-        direct: scenario === 'stable' && id === 'beta' ? true : undefined,
         nodes: [id === 'alpha' ? 'publish' : 'copy'], scope, seconds: 20,
         needs: phase === 'missing' ? ['unknown'] : phase === 'cycle' ? [taskId] : [] }], decisions: [] });
     }
@@ -257,25 +263,27 @@ async function fixture(scenario) {
     const card = payload && JSON.parse(payload);
     const task = card?.id;
     if (scenario === 'execution' && task && prompt.includes('Execute this assignment')) {
-      const bash = command => ({tool_calls:[{index:0,id:`tool_${messages.length}`,type:'function',function:{name:'bash',arguments:JSON.stringify({command})}}]});
       const outputs = messages.filter(m => m.role === 'tool');
       if (task === 'late' && outputs.length === 1) {
         assert.match(prompt, /ONP budget warning:/);
-        return bash("onp handoff --blocked 'need-help'");
+        return call(['handoff','--blocked','need-help']);
       }
       if (outputs.length) return {content:'complete'};
       workers.push(task);
       if (phase !== 'legacy') assert.equal(card.lead_guidance,guidance);
       assert.equal(model,task === 'left' ? 'spare' : 'loop');
-      if (task === 'late') return bash('onp brief');
+      if (task === 'late') return call(['brief']);
       if (task === 'right') {
-        if (phase === 'wave') return bash("onp handoff --blocked 'need-help'");
+        if (phase === 'wave') return call(['handoff','--blocked','need-help']);
         assert.equal(card.previous_lead_advice.summary,advice);
       }
-      return bash(`echo approved > ${task} && onp handoff '${privateNote}'`);
+      return call(['handoff',privateNote], [{path:task,content:'approved\n'}]);
     }
     if (parallel && task && prompt.includes('Execute this assignment')) {
       requests.push({ task, model, advice: prompt.includes('copy from integrated alpha') });
+    }
+    if (parallel && task === 'beta' && prompt.includes('Execute this assignment') && messages.filter(m => m.role === 'tool').length === 1) {
+      return call(['handoff',privateNote]);
     }
     if (prompt.includes('ONP_REVIEW')) {
       const read = messages.find(m => m.role === 'tool');
@@ -292,12 +300,12 @@ async function fixture(scenario) {
     if (task && prompt.includes('Execute this assignment') && !messages.some(m => m.role === 'tool')) {
       const correction = prompt.includes(counterexample);
       workers.push({ task, correction });
-      const edit = parallel || task === 'gamma' ? `echo approved > ${task}` :
-        task === 'beta' ? 'cat alpha > beta' : `echo ${correction ? 'approved' : 'draft'} > alpha`;
-      const finding = parallel && task === 'beta' ?
-        "test ! -f alpha && onp finding 'copy has no alpha in this wave' --evidence 'test ! -f alpha' --experience copy-source --version 1 && " : '';
-      const command = `${edit} && ${finding}onp handoff '${privateNote}'`;
-      return { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } }] };
+      const content = task === 'alpha' && !parallel && !correction ? 'draft\n' : 'approved\n';
+      if (parallel && task === 'beta') {
+        assert.throws(() => git('show', `${card.integration}:alpha`));
+        return call(['finding','copy has no alpha in this wave','--evidence','alpha absent in integration','--experience','copy-source','--version','1'], [{path:task,content}]);
+      }
+      return call(['handoff',privateNote], [{path:task,content}]);
     }
     return { content: 'complete' };
   }
@@ -326,7 +334,7 @@ async function fixture(scenario) {
     }
     if (scenario === 'stable') {
       const expected = marker === 'RECRUIT' ? 'director' : marker?.toLowerCase() ??
-        (body.includes('ONP_REVIEW') ? 'review' : /Execute this assignment yourself|ONP_LEAD_/.test(body) ? 'lead' : 'loop');
+        (body.includes('ONP_REVIEW') ? 'review' : body.includes('ONP_LEAD_') ? 'lead' : 'loop');
       assert.equal(request.model, expected);
     }
     if (scenario === 'execution' && phase === 'late' && request.model === 'loop' && !request.messages.some(m => m.role === 'tool')) {
@@ -791,7 +799,7 @@ async function fixture(scenario) {
       assert.deepEqual(observations.samples.map(s => s.task), ['alpha', 'beta']);
       for (const sample of observations.samples) {
         const actual = requests.filter(r => r.task === sample.task);
-        assert.equal(actual.length, 2);
+        assert.equal(actual.length, sample.task === 'beta' ? 3 : 2);
         assert.ok(actual.every(r => `lab/${r.model}` === preview.choices[sample.task].model));
         assert.deepEqual(sample.selection, preview.choices[sample.task]);
         assert.deepEqual(sample.execution.models, [sample.selection.model]);
@@ -803,7 +811,7 @@ async function fixture(scenario) {
       assert.deepEqual(beta.context.advice['copy-source'], [1]);
       assert.equal(beta.context.findings, 1);
       const attempt = cli('history', 'beta').task.attempts[0];
-      assert.equal(attempt.findings[0].evidence, 'test ! -f alpha');
+      assert.equal(attempt.findings[0].evidence, 'alpha absent in integration');
       assert.equal(cli('context', 'beta').experiences.length, 0);
       const noteArgs = ['copy checks passed', '--condition', 'independent generation', '--counterexample', 'source unavailable during wave'];
       assert.throws(() => run(binary, 'model-note', 'beta', observations.samples[0].attempt, ...noteArgs), /settled attempt/);
@@ -826,7 +834,7 @@ async function fixture(scenario) {
       const explicit = cli('worker-models', '--model', 'lab/loop', '--', 'gamma').choices.gamma;
       assert.equal(explicit.source, 'explicit');
       assert.equal(explicit.model, 'lab/loop');
-      assert.equal(requests.length, 4);
+      assert.equal(requests.length, 5);
       await invoke('dispatch', 'gamma', '--model', 'lab/loop', '--role-seconds', '10');
       assert.deepEqual(handbacks.slice().sort(), ['alpha', 'beta', 'gamma'].map(id => [id, cli('history', id).task.candidate]));
       const gamma = cli('observations', 'gamma').samples[0];
@@ -844,8 +852,9 @@ async function fixture(scenario) {
     const attempts = [...tasks.alpha.attempts, ...tasks.beta.attempts];
     assert.deepEqual(attempts.map(a => a.handoffs.at(-1).text), [privateNote, privateNote, privateNote]);
     assert.ok(reviews.every(r => !r.leaked));
-    assert.deepEqual(handbacks, reviews.slice(0, 2).map(r => [r.task, r.candidate]));
-    assert.deepEqual(dispatches, [['alpha']], 'reuse fresh Lead planning; reconsider only the rejected attempt');
+    assert.deepEqual(handbacks, reviews.map(r => [r.task, r.candidate]));
+    assert.deepEqual(dispatches, [['alpha'], ['beta']], 'reconsider the rejected attempt and the downstream task after integration');
+    assert.ok(tasks.beta.attempts[0].lead.dispatch > tasks.alpha.attempts[1].lead.handback);
     assert.equal(tasks.alpha.attempts[0].lead.dispatch, null);
     assert.ok(tasks.alpha.attempts[1].lead.dispatch > tasks.alpha.attempts[0].lead.handback);
     const consultations = 8 + dispatches.length + handbacks.length;
@@ -858,8 +867,8 @@ async function fixture(scenario) {
     assert.equal(tasks.alpha.attempts[0].responsible, 'Atlas');
     assert.ok(!tasks.alpha.attempts[0].direct);
     assert.equal(tasks.beta.attempts[0].responsible, 'Delta');
-    assert.equal(tasks.beta.attempts[0].direct, true);
-    assert.deepEqual(tasks.beta.attempts[0].execution.models, ['lab/lead']);
+    assert.equal(tasks.beta.attempts[0].direct, false);
+    assert.deepEqual(tasks.beta.attempts[0].execution.models, ['lab/loop']);
     assert.ok(cli('status').consultation_ms > 0);
     assert.equal(summary.events.reject, 1);
     const { samples } = cli('observations', 'alpha');
@@ -937,7 +946,7 @@ async function fixture(scenario) {
     assert.equal(coverage.expected_managed_operations, project.counts['role-start'] + 4);
     assert.deepEqual(coverage.missing_operations, []);
     assert.equal(coverage.expected_managed_operations, runs.length);
-    assert.equal(runs.filter(r => r.role === 'worker').length, 3);
+    assert.equal(runs.filter(r => r.role === 'worker').length, 4);
     assert.ok(runs.every(r => r.assignment_bytes > 0));
     assert.ok(runs.every(r => r.hub_registered === true));
     assert.equal(usage.assignment_bytes, runs.reduce((sum,r) => sum + r.assignment_bytes, 0));
@@ -964,19 +973,20 @@ async function fixture(scenario) {
   }
 }
 
-await fixture('execution');
-console.log('Domain dispatch, handback, bounded escalation, revocation, recovery, budget and anonymized management evidence passed');
-await fixture('incremental');
-console.log('Incremental graph, role routing, scoped onboarding, guide recovery and atomic rejection passed');
-await fixture('stable');
-console.log('Design, cross-domain dependency, independent rejection, corrected candidate and Stable passed');
-await Promise.all(['parallel', 'wrong-tier'].map(fixture));
-console.log('Per-task routing, tier permissions, checked model notes, findings and explicit overrides passed');
-await fixture('pending');
-console.log('Five Director conversations separated planning, staffing, approval, reviewed integration and Stable release');
-await fixture('escape');
-console.log('Out-of-scope Lead proposal left the graph unchanged');
-await fixture('limit');
-console.log('Reviewer rejection paused the task at the retry limit');
-await Promise.all(['revision', 'malformed', 'unavailable'].map(fixture));
-console.log('Empty tier stopped design before reservation. Revision drift and malformed replies settled the role');
+const scenarios = ['execution','incremental','stable','parallel','wrong-tier','pending','escape','limit','revision','malformed','unavailable'];
+const selected = process.argv.slice(3);
+for (const name of selected) assert.ok(scenarios.includes(name), `Unknown management scenario: ${name}`);
+const pending = selected.length ? [...new Set(selected)] : scenarios;
+// Run independent projects in bounded parallel slots, retaining individual outcomes.
+const failures = [];
+async function next() {
+  while (pending.length) {
+    const name = pending.shift();
+    try {
+      await fixture(name);
+      console.log(`Management scenario passed: ${name}`);
+    } catch (error) { failures.push(error); }
+  }
+}
+await Promise.all([next(), next(), next()]);
+if (failures.length) throw new AggregateError(failures, 'Management scenarios failed');

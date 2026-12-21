@@ -311,11 +311,6 @@ impl Project {
         let task = &self.tasks[id];
         let domain = self.task_domain(task);
         let lead = domain.and_then(|d| self.lead(d));
-        // Direct attempts also restore through the restricted worker context endpoint.
-        let role = match role {
-            Role::Worker if task.direct => Role::Lead,
-            other => other,
-        };
         if self.goals.len() > 1 {
             card["original_goal"] = json!(self.goals.first());
         }

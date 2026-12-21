@@ -89,7 +89,7 @@ onp context mobile
 - Director 用 `onp --at-revision 12 map -` 从标准输入一次提交 JSON。`goal` 为修订后的项目目标，`nodes` 为完整替换的节点，`contracts` 为新版约束，`tasks` 为新增任务。字段可省略。只有目标变化时全部任务受影响，局部修订时需列全变化的节点和契约。节点需要同时提交 `files` 和 `uses`，例如 `{"nodes":[{"id":"order.retry","domain":"client","description":"重启复用原标识","files":["app/retry.ts"],"uses":["order.create"]}]}`。过期修订、缺失引用、任务环会拒绝整批变更。结果中的 `previous` 保留旧关系，`affected` 覆盖修改前后的消费者和下游任务。
 - `onp impact idempotency` 返回相关领域和联系人。`onp team --lead Delta` 或 `onp team --domain client` 查看任命、职责、保护范围、入职资料、在途任务和待核清事件。`guide_review` 给出上次入职后需复核的变更修订号，复核前 Lead 卡不再注入旧指引。角色咨询失败时查看 `last_consultation` 和 `onp history`。
 - 已有图上用 `onp design --if-revision 12 --scope app --recruit` 只补缺。增加 `--domain client` 只处理指定领域，可让在任 Lead 复核指引。需要保护契约但没有开发任务的领域也能任职，`--max-tasks 0` 限制本轮不得增加任务。
-- 拆分任务时写明 `--exclusions`，由 Lead 自做的部分单列任务并加 `--direct`。Director 授权派发后沿用任命模型、隔离工作树和验收流程。变更执行者前先核清在途尝试，再用 `onp transfer mobile --to worker --scope app/retry.ts --reason '已完成接口核查'`。范围只能缩小。`--to lead` 需要在任负责人。
+- 拆分任务时写明 `--exclusions`。由独立 Worker 实现；测试编写单列任务，Lead 只规划和复核。旧项目的 Lead 直执任务不再派发。先核清在途尝试，再用 `onp transfer mobile --to worker --scope app/retry.ts --reason '已完成接口核查'`，范围只能缩小。
 - 交接前先收回在途任务并取得用户交还。Director 可用 `onp dismiss client Delta --reason '职责调整'` 结束任命，再定向招募。已有独立入职证据时可用 `onp appoint client Delta --model 提供商/模型 --remit 职责 --exclusions 边界 --reason 依据 --guide guide.json` 登记，替换在任人须指定 `--at-revision`。指南包含 `sources` 字符串数组以及 `practices`、`verify` 和 `troubleshoot` 正文。手动登记依赖操作者核实资料来源。
 - 核清变更后 Director 用 `onp acknowledge client Delta --through 17` 记录已处理到的修订。回执不批准决定，也不会恢复过期指引。接任者继承未处理变化。查看团队、查询待办和已读回执都不启动模型。
 
@@ -186,10 +186,10 @@ onp orchestrate --if-revision 12 --design --scope server --scope app \
 
 ### 执行阶段的领域管理
 
-Director 使用 `dispatch` 或 `orchestrate` 时，默认由当前单一领域的在任 Lead 管理委派的 Worker。咨询额外占用项目时间和槽位，按上面的 `--role-seconds` 计。只授权执行、不授权追加领域咨询时，面板选择“不追加 Lead 咨询”，CLI 加 `--workers-only`；斜杠派发也支持该参数，斜杠编排的 JSON 选项用 `workersOnly: true`。这不取消显式建图、Lead 自做、独立审查或已有复核要求。无任命、手工 `start`、独立 Lead 会话自己派发时不另起管理 Lead。
+Director 使用 `dispatch` 或 `orchestrate` 时，默认由当前单一领域的在任 Lead 管理委派的 Worker。咨询额外占用项目时间和槽位，按上面的 `--role-seconds` 计。只授权执行、不授权追加领域咨询时，面板选择“不追加 Lead 咨询”，CLI 加 `--workers-only`；斜杠派发也支持该参数，斜杠编排的 JSON 选项用 `workersOnly: true`。这不取消显式建图、独立审查或已有复核要求。无任命、手工 `start`、独立 Lead 会话自己派发时不另起管理 Lead。
 
 1. **派前。** 新规划中由同一任期的 Lead 提出的任务，分工仍有效且没有改选时可以直接执行。旧任务、返工、改选或相关变更需要重新判断。同一批、同一领域合并询问一次。Lead 可给指导、在 Worker 等级内调整选型或要求 Director 决定。显式 `--model` 不能改。未完整回答或有人升级时整批不启动 Worker。
-2. **执行中。** `team` 的 `duty` 区分咨询、自做、等待 Worker、待复核、阻塞、时间不足、升级、恢复与休眠。等待期间不维持常驻模型。剩余时间进入最后 20%（最多提前 60 秒）时，下一次已有请求会提示尽快收尾。无法安全完成就保存检查点并阻塞交接。没有新请求时可能收不到提示。
+2. **执行中。** `team` 的 `duty` 区分咨询、历史直执、等待 Worker、待复核、阻塞、时间不足、升级、恢复与休眠。等待期间不维持常驻模型。剩余时间进入最后 20%（最多提前 60 秒）时，下一次已有请求会提示尽快收尾。无法安全完成就保存检查点并阻塞交接。没有新请求时可能收不到提示。
 3. **交回。** 整批执行结束后按候选逐项只读复核，在单槽项目也可运行。阻塞或确认超时只检查已固定的检查点或基线，保留原工作树，不提交、不自行续时。Lead 可给下一次尝试建议或升级给 Director，任务仍暂停。发生接管、撤权或范围外修订时需先核对现场。`onp summary --since 42` 的 `lead_reports` 按领域和任务汇总本段最新交接；`onp changes --task mobile --since 42` 可追踪实际咨询与作业。
 4. **补复核。** 如已有候选仍显示 `lead_review`，用面板的“请负责人复核候选”，或让 Director 执行 `onp lead-review mobile --if-revision 42`（换成当前修订号）。它也可接手旧版的待审 Worker 候选，不重跑开发。正常全项目编排会接续这些复核。若被升级，先处理问题，再退回候选或恢复后重新复核。`ready` 仅表示可以独立验收，不会自动通过、合并或发布。
 
@@ -204,9 +204,9 @@ onp plan --parallel 2
 onp orchestrate --if-revision 42 --parallel 2 --reviewer qa --environment local --release -- node verify.mjs
 ```
 
-先处理待审、已验收的候选，再选择一批可并行任务。每批全部交审后，按任务 ID 依次检查独立候选和合并版本。下游任务从新的集成提交启动。默认停在 Integration，显式指定 `--release` 才会对最终提交再次验收并更新 Stable。成功时返回本次 `summary`。`--model`、`--max-bytes`、`--advice` 适用于每一批。
+先处理待审、已验收的候选，再选择一批可并行任务。每批全部交审后，按任务 ID 依次检查独立候选和合并版本。下游任务从新的集成提交启动。默认停在 Integration，显式指定 `--release` 才会核对最终提交的证据覆盖并更新 Stable。成功时返回本次 `summary`。`--model`、`--max-bytes`、`--advice` 适用于每一批。
 
-检查程序在独立工作树运行，可用 `ONP_CHECK_ACTION` 区分 `accept`、`merge`、`release` 和手工 `recheck`，`ONP_CHECK_TASK` 给出任务 ID，发布时为空。候选验收只应要求本任务的产物，完整集成验收可以检查所有任务。请使用可信的测试程序。验收者由调用者声明。需要额外的模型审查时可为 Reviewer 分配等级，或显式指定 `--review-model`。
+只有操作方能指定可信验收程序。`ONP_CHECK_TASK` 给出任务 ID，`ONP_CHECK_ACTION` 表示首次执行的动作，不保证每个阶段再次执行。需要额外的只读审查时可为 Reviewer 分配等级或指定 `--review-model`。模型意见不能替代验证结果。
 
 有未结算尝试时先核对 `onp recover`。任一 Worker 未交审、检查失败、执行期间出现本批之外的项目修订，或剩余任务全部受阻时停止。已通过的步骤保留。用 `onp summary --since 42` 定位停点，处理阻塞后重新 `plan` 并用新修订号继续。失效成果需显式 `recheck` 或 `reopen`。
 
@@ -230,14 +230,18 @@ onp orchestrate --if-revision 42 --parallel 2 --reviewer qa --environment local 
 
 ### 验收与交付
 
-命令末尾的检查由调用者明确指定。替换为该项目实际可复现的验收命令。每次在独立的临时工作树运行，需要的依赖也应在该环境中可用。验收者名称、环境、命令行与结果会写入项目历史，请勿在参数里放密钥。
+用工程面板指定独立验收人、环境和可信命令。以下给出对应的操作端参数，不是模型可调用的操作。程序按任务验收条件、前置与传递依赖、批准版本及相关文件确定验证输入。把全部依赖登记在图上，使用能独立检查该功能的窄配方。审批或模型交接都不是测试凭证，命令行与结果会进入历史，勿写密钥。
+
+同输入首次登记 `check-start`，成功后按 `verification.grant` 复用，`reused` 区分复用与实跑。并发、未结算、失败和更换命令不会获准重复执行。先修正原因，提供新的相关输入。合并仍校验源码与证据；发布不重跑程序，要求全部任务有当前环境的证据，且指定配方在其中。若需要新的联合行为检查，应将其列为独立验收需求并绑定相关依赖。
+
+验证使用 Linux `/usr/bin/bwrap` 与用户命名空间。只提供系统运行时、临时目录与隔离工作树 `/work`，不继承宿主会话、网络、凭据或用户主目录。配方须能离线运行，并使用工作树内或系统提供的依赖。沙箱不可用时不会退回宿主执行。这不是对任意外部终端的管控，也不能判别可信配方内部是否重复执行了同一个用例。
 
 ```sh
-onp accept server --reviewer api-lead --environment local -- npm test -- orders
-onp merge server --reviewer api-lead --environment local -- npm test -- orders
-onp accept mobile --reviewer client-lead --environment local -- npm test -- retry
-onp merge mobile --reviewer client-lead --environment local -- npm test -- retry
-onp release --reviewer qa --environment local -- npm test
+onp accept server --reviewer qa --environment local -- node verify.mjs
+onp merge server --reviewer qa --environment local -- node verify.mjs
+onp accept mobile --reviewer qa --environment local -- node verify.mjs
+onp merge mobile --reviewer qa --environment local -- node verify.mjs
+onp release --reviewer qa --environment local -- node verify.mjs
 onp clean --stable --dry-run
 onp clean --stable --to ../orders-delivery
 ```
@@ -281,7 +285,7 @@ onp run --observe
 onp list
 ```
 
-默认模式在主会话处理新需求时附加路由指引。`[ONP direct]` 表示自己执行，`[ONP prune]` 表示只保留必要环节，`[ONP full]` 表示需要跨域协调。标记由 Director 随首次回复给出，无需单独发送分类请求。严格的输出格式优先，未看到标记会记为 `unreported`。标记是模型声明，可结合子代理用量和实际验收判断它是否奏效。`--observe` 只采集事件，适合做对照。直接运行 `omp` 不启用 ONP。
+默认模式在主会话处理新需求时附加路由指引。`[ONP direct]` 表示直接回答或单个 Worker 处理，`[ONP prune]` 表示只保留必要环节，`[ONP full]` 表示需要跨域协调。标记由 Director 随首次回复给出，无需单独发送分类请求。严格的输出格式优先，未看到标记会记为 `unreported`。标记是模型声明，可结合子代理用量和实际验收判断它是否奏效。`--observe` 是非受管的事件采集对照，不授予 ONP 操作权。直接运行 `omp` 不启用 ONP。
 
 新需求直接在对话中提出。保存目标后，先核对工程图和授权范围，再开始需要额外资源的工作。
 

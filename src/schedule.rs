@@ -24,10 +24,6 @@ pub struct TaskInput {
     #[arg(long, default_value = "")]
     #[serde(default)]
     exclusions: String,
-    /// Reserve execution for the appointed Lead.
-    #[arg(long)]
-    #[serde(default)]
-    direct: bool,
     #[arg(long)]
     accept: String,
     #[arg(long = "node", required = true)]
@@ -56,7 +52,7 @@ impl TaskInput {
             Task {
                 owner: self.owner,
                 exclusions: self.exclusions,
-                direct: self.direct,
+                direct: false,
                 goal: self.goal,
                 acceptance: self.accept,
                 nodes: self.nodes.into_iter().collect(),
@@ -169,6 +165,9 @@ pub(crate) fn event_summary(event: &Value, include_affected: bool) -> Value {
     {
         row["affected"] = json!(affected);
     }
+    if let Some(v) = detail.get("verification") {
+        row["verification"] = v.clone();
+    }
     if event["action"] == "check-failed" {
         row["check"] = detail["action"].clone();
     }
@@ -213,13 +212,12 @@ impl Project {
     pub fn division_issues(&self, id: &str) -> Vec<String> {
         let task = &self.tasks[id];
         let mut issues = Vec::new();
-        if self.task_lead(task).is_none() {
-            if task.direct {
-                issues.push("direct execution requires an appointed Lead for one domain".into());
-            }
-            return issues;
+        if task.direct {
+            issues.push(format!(
+                "Lead execution retired: transfer {id} --to worker with a reason"
+            ));
         }
-        if task.exclusions.trim().is_empty() {
+        if self.task_lead(task).is_some() && task.exclusions.trim().is_empty() {
             issues.push("missing task exclusions: clarify non-goals with the Lead".into());
         }
         for (other, t) in &self.tasks {
@@ -267,7 +265,7 @@ impl Project {
                 let selected = &self.tasks[*other];
                 if overlaps(task, selected) {
                     Some(format!("scope held by {other}"))
-                } else if same_delivery(task, selected) && self.task_lead(task).is_some() {
+                } else if same_delivery(task, selected) {
                     Some(format!("duplicate delivery held by {other}"))
                 } else {
                     None

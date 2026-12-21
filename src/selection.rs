@@ -258,28 +258,8 @@ pub struct Policy<'a> {
 impl Policy<'_> {
     pub fn resolve<'a>(&'a self, p: &'a Project, task: &str) -> Result<Resolved<'a>> {
         let t = p.task(task)?;
-        // A direct assignment has its own appointment, independent of Worker availability.
         if t.direct {
-            if !matches!(self.role, Role::Director) {
-                return Err(
-                    "direct execution requires authorization by the Director session".into(),
-                );
-            }
-            let lead = p
-                .task_lead(t)
-                .ok_or("direct execution requires an appointed Lead")?;
-            if self.explicit.is_some_and(|id| id != lead.model) {
-                return Err(
-                    "--model must match the appointed Lead model for direct execution".into(),
-                );
-            }
-            self.routes.check_lead_model(&lead.model)?;
-            return Ok(Resolved {
-                executor: &lead.name,
-                model: &lead.model,
-                source: "appointment",
-                reason: &lead.reason,
-            });
+            return Err("Lead execution retired; transfer this task to a Worker".into());
         }
         let managed = self.routes.routes.contains_key("worker");
         let default = self
@@ -408,10 +388,7 @@ pub fn execute(mut store: Store, command: Command) -> Result<()> {
         } => {
             let t = p.task(&task)?;
             if t.direct {
-                return Err(
-                    "a direct task uses the appointed Lead model. Transfer it to a Worker first"
-                        .into(),
-                );
+                return Err("Lead execution retired. Transfer this task to a Worker first".into());
             }
             if t.progress != Progress::Pending || t.claimed {
                 return Err("model selection requires a pending, unclaimed task".into());

@@ -1,3 +1,4 @@
+mod agent;
 mod commands;
 mod context;
 mod delivery;
@@ -68,6 +69,15 @@ enum Cli {
         webgl: bool,
         #[arg(last = true)]
         omp_args: Vec<OsString>,
+    },
+    #[command(hide = true)]
+    Agent {
+        #[arg(long)]
+        confirmed: bool,
+        #[arg(long)]
+        changes: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     #[command(hide = true)]
     WebState,
@@ -283,6 +293,31 @@ fn run(
     if forwarded.iter().any(|arg| arg == "--no-tools") {
         return Err("OMP --no-tools disables the ONP extension".into());
     }
+    // Enforce the ceiling before extension loading, even if OMP cannot load our hook.
+    let mut restricted = Vec::new();
+    let forwarded = if matches!(mode, Mode::Auto) {
+        let mut args = forwarded.iter();
+        while let Some(arg) = args.next() {
+            match arg.to_str().unwrap_or_default() {
+                "--tools" => {
+                    args.next().ok_or("--tools needs a value")?;
+                }
+                "--no-extensions" | "--no-lsp" | "--no-context-files" | "--no-rules"
+                | "--no-skills" => {}
+                s if s.starts_with("--tools=") || s.starts_with("--only-mcp=") => {}
+                "-e" | "--extension" | "--extensions" | "--only-mcp" => {
+                    return Err("custom executable extensions are unavailable in ONP".into());
+                }
+                s if s.starts_with("--extension=") || s.starts_with("-e=") => {
+                    return Err("custom executable extensions are unavailable in ONP".into());
+                }
+                _ => restricted.push(arg.clone()),
+            }
+        }
+        restricted.as_slice()
+    } else {
+        forwarded
+    };
     let web_run = matches!(invocation, Invocation::Web { .. });
     let interactive = web_run || matches!(invocation, Invocation::Interactive);
     let requested = if interactive {
@@ -313,6 +348,8 @@ fn run(
     let plugin = dir.join("onp.ts");
     let events = dir.join("events.jsonl");
     fs::write(&plugin, PLUGIN)?;
+    let gate = dir.join("gate.ts");
+    fs::write(&gate, include_str!("../omp/gate.ts"))?;
     let hub = dir.join("hub.ts");
     fs::write(&hub, HUB)?;
     let panel = dir.join("panel.ts");
@@ -320,7 +357,10 @@ fn run(
     let models = dir.join("models.ts");
     fs::write(&models, MODELS)?;
     let lease = File::create_new(&events)?;
-    lease.lock()?;
+    // Metrics-only OMP is not an ONP control host.
+    if matches!(mode, Mode::Auto) {
+        lease.lock()?;
+    }
     let run = Run {
         mode,
         started,
@@ -366,6 +406,22 @@ fn run(
         .arg("-e")
         .arg(&plugin)
         .env_remove("ONP_REQUESTED_EFFORT");
+    if matches!(mode, Mode::Auto) {
+        command.args([
+            "--no-extensions",
+            "--no-lsp",
+            "--no-rules",
+            "--no-skills",
+            "--no-context-files",
+            "--only-mcp=onp-none",
+            "--tools",
+            if matches!(invocation, Invocation::Consultation { .. }) {
+                "read,grep,glob"
+            } else {
+                "read,grep,glob,onp"
+            },
+        ]);
+    }
     if let Some((index, model, effort)) = requested {
         command
             .args(&forwarded[..index])
@@ -439,6 +495,7 @@ fn run(
         serde_json::to_vec(&Outcome { exit, elapsed_ms })?,
     )?;
     fs::remove_file(plugin)?;
+    fs::remove_file(gate)?;
     fs::remove_file(hub)?;
     fs::remove_file(panel)?;
     fs::remove_file(models)?;
@@ -500,6 +557,15 @@ fn cli() -> Result<u8> {
     if !matches!(command, Cli::Run { .. } | Cli::Web { .. }) {
         require_host()?;
     }
+    if let Cli::Agent {
+        args,
+        confirmed,
+        changes,
+    } = command
+    {
+        agent::invoke(args, confirmed, changes)?;
+        return Ok(0);
+    }
     if let Cli::Skill { topic } = command {
         skills::show(topic.as_deref())?;
         return Ok(0);
@@ -536,7 +602,7 @@ fn cli() -> Result<u8> {
         Ok(dir)
     };
     match command {
-        Cli::Project(_) | Cli::Skill { .. } => unreachable!(),
+        Cli::Project(_) | Cli::Skill { .. } | Cli::Agent { .. } => unreachable!(),
         Cli::Web { webgl, omp_args } => {
             if omp_args.iter().any(|a| {
                 matches!(
