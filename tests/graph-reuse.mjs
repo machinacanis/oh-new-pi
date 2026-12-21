@@ -1,0 +1,107 @@
+// Black-box acceptance: all workspaces, graph reads and cache entries are real.
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { startHost } from './host.mjs';
+
+const binary = resolve(process.argv[2]);
+const root = mkdtempSync(join(tmpdir(), 'onp-reuse-'));
+const cwd = join(root, 'repo');
+const env = { HOME: root, PATH: process.env.PATH, XDG_STATE_HOME: root, OMP_DAEMON_DIR: join(root,'daemon') };
+const stop = await startHost(binary, env);
+const call = (dir, ...args) => JSON.parse(execFileSync(binary,args,{cwd:dir,env,encoding:'utf8',stdio:'pipe'}));
+const cli = (...args) => call(cwd,...args);
+const revision = () => String(cli('plan').revision);
+const admin = (...args) => cli('--at-revision',revision(),'tool',...args);
+const check = ['--reviewer','Verifier','--environment','offline','--','test','-s','measure.py'];
+const task = (id, node, path) => cli('task',id,'Build '+id,'--owner','code','--scope',path,'--node',node,'--accept','deliver '+id);
+const finish = (job, path, text) => {
+  const {id,attempt} = job.card;
+  writeFileSync(join(job.workspace,path),text);
+  call(job.workspace,'handoff','delivered '+id);
+  cli('submit',id,attempt.id);
+  cli('accept',id,...check);
+  assert.equal(cli('merge',id,...check).verification.reused,true);
+};
+try {
+  mkdirSync(cwd);
+  const git = (...args) => execFileSync('git',args,{cwd,env,stdio:'pipe'});
+  git('init','-q'); git('config','user.name','Test'); git('config','user.email','test@example.invalid');
+  writeFileSync(join(cwd,'values.py'),'def count():\n    return 7\n');
+  writeFileSync(join(cwd,'other'),'unrelated');
+  git('add','.'); git('commit','-qm','base');
+  cli('init','graph-first');
+  const node = (id,...args) => cli('node',id,id,'--domain','code',...args);
+  node('values','--file','values.py');
+  node('measure','--uses','values','--kind','intended','--file','measure.py');
+  node('screen','--uses','measure');
+  task('create','measure','measure.py');
+  task('another','measure','measure.py');
+  task('one','screen','one.txt'); task('two','screen','two.txt');
+  assert.throws(()=>cli('agent','--','tool','reserve','measure','create','measure.py'),/trusted operator/);
+  const reserve = ['--at-revision',revision(),'tool','reserve','measure','create','measure.py'];
+  const claims = await Promise.allSettled([1,2].map(()=>promisify(execFile)(binary,reserve,{cwd,env})));
+  assert.deepEqual(claims.map(r=>r.status).sort(),['fulfilled','rejected']);
+  assert.throws(()=>admin('reserve','measure','another','measure.py'),/reserved|already/);
+  assert.throws(()=>admin('publish','measure'),/integrated/);
+  assert.throws(()=>cli('start','another','B'),/measure/);
+  assert.throws(()=>cli('start','one','A'),/measure/);
+  const build = cli('start','create','Builder');
+  const worker = (...args) => call(build.workspace,...args);
+  assert.throws(()=>worker('route','two'),/assignment|assigned/);
+  assert.throws(()=>worker('route','--path','other'),/graph/);
+  assert.match(worker('route','--path','values.py','--line','2').text,/return 7/);
+  assert.throws(()=>worker('finding','wrong','--node','screen','--evidence','other:1'),/node/);
+  worker('finding','count source','--node','measure','--evidence','values.py:2');
+  worker('finding','summarize counts','--node','measure','--kind','automate','--evidence','values.py:2');
+  const source = `import json, pathlib, os
+assert not os.path.exists('other') and 'ONP_EVENTS' not in os.environ
+p = pathlib.Path('values.py').read_text()
+print(json.dumps({'value':int(p.split()[-1])}))
+`;
+  finish(build,'measure.py',source);
+  admin('publish','measure');
+  assert.throws(()=>cli('start','another','B'),/measure/);
+  const route = cli('route','one');
+  assert.equal(route.action.next,'dispatch');
+  assert.deepEqual(route.scope,['one.txt']);
+  assert.equal(route.tools.measure.state,'cold');
+  assert.equal(route.sources['values.py'].symbols.count[0],1);
+  assert.match(JSON.stringify(route.knowledge),/count source/);
+  assert.match(JSON.stringify(route.knowledge),/summarize counts/);
+  assert.doesNotMatch(JSON.stringify(cli('context','one','--independent')),/count source|summarize counts/);
+  const first=cli('start','one','A');
+  const result=call(first.workspace,'route').tools.measure;
+  assert.equal(result.result.value,7);
+  assert.equal(first.card.route.tools.measure.grant,result.grant);
+  assert.throws(()=>admin('retire','measure'),/active|running/);
+  finish(first,'one.txt','7');
+  const second=cli('start','two','B');
+  assert.equal(call(second.workspace,'route').tools.measure.grant,result.grant);
+  finish(second,'two.txt','7');
+  const stats=cli('tool','list').measure;
+  assert.equal(stats.executions,1); assert.equal(stats.reuses,1);
+  task('revise','values','values.py');
+  finish(cli('start','revise','C'),'values.py','def count():\n    return 8\n');
+  task('three','screen','three.txt');
+  const fresh=cli('route','three');
+  assert.equal(fresh.tools.measure.state,'cold');
+  assert.doesNotMatch(JSON.stringify(fresh.knowledge),/count source/);
+  const third=cli('start','three','D');
+  const changed=call(third.workspace,'route').tools.measure;
+  assert.notEqual(changed.grant,result.grant); assert.equal(changed.result.value,8);
+  finish(third,'three.txt','8');
+  admin('retire','measure');
+  assert.deepEqual(cli('route','three').tools,{});
+  admin('reserve','measure','another','measure.py');
+  finish(cli('start','another','E'),'measure.py','raise ValueError()\n');
+  admin('publish','measure');
+  task('four','screen','four.txt');
+  assert.throws(()=>cli('start','four','F'),/failed/);
+  assert.throws(()=>cli('start','four','G'),/failed/);
+  assert.equal(cli('tool','list').measure.failures,1);
+  console.log('Graph routes, scoped reads, isolated delivery, unique ownership, cold/warm/changed inputs, retirement and failed execution passed');
+} finally { await stop(); rmSync(root,{recursive:true,force:true}); }
